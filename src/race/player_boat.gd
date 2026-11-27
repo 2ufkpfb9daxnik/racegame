@@ -1,34 +1,39 @@
 extends CharacterBody3D
 
-const MAX_SPEED := 18.0
-const ACCEL := 20.0
+const SPEED_TO_KMH := 4.2
+## 直線の巡航。この速度を維持したほうが、チャージの抜き差しより速い。
+const CRUISE_KMH := 150.0
+const MAX_SPEED := CRUISE_KMH / SPEED_TO_KMH
+const ACCEL := 40.0
 const BOOST_ACCEL_MUL := 1.75
-const BOOST_MAX_SPEED := 24.0
+## 加速床。巡航より速く、チャージ解放（200 km/h）より遅い。
+const BOOST_KMH := 180.0
+const BOOST_MAX_SPEED := BOOST_KMH / SPEED_TO_KMH
+## 加速床を出たあと、巡航まで戻す速さ（内部速度/秒）
+const BOOST_COAST_DECEL := 5.0
 const JUMP_PAD_VY := 14.0
 const JUMP_PAD_LOCK := 0.45
 ## 左クリック中、毎秒この分だけ一定で減速する（秒速度）
 const BRAKE_DECEL := 22.0
 ## ブレーキ中に溜まるチャージ（0〜1）。離すと速度に換算して解放する。
 const BRAKE_CHARGE_MAX := 1.0
-## 速度に関係なく一定。満速時 0.85/秒 の 2.5 倍（直前の半分）。
-const BRAKE_CHARGE_FILL := 2.125
-## 表示用 km/h 換算（display_speed と同じ係数）
-const SPEED_TO_KMH := 4.2
+## 速度に関係なく一定。巡航からブレーキ下限まで減速しきる頃に 100% になる。
+const BRAKE_CHARGE_FILL := 0.71
 ## ブレーキしてもこれ以下には落ちない
 const BRAKE_MIN_KMH := 20.0
 const BRAKE_MIN_SPEED := BRAKE_MIN_KMH / SPEED_TO_KMH
 ## チャージ 100% 解放時の目標表示速度
 const CHARGE_RELEASE_KMH_FULL := 200.0
 const CHARGE_RELEASE_SPEED_FULL := CHARGE_RELEASE_KMH_FULL / SPEED_TO_KMH
-## 解放速度を維持する時間。その後は BRAKE_DECEL と同じ割合で巡航速度まで落とす。
-const CHARGE_BURST_HOLD := 2.0
+## 巡航を超える解放だけ、この時間だけ速度を維持する。その後は BRAKE_DECEL と同じ割合で巡航まで落とす。
+const CHARGE_BURST_HOLD := 1.0
 const MAX_WHEEL_ANGLE := deg_to_rad(32.0)
 const WHEEL_RESPONSE := 6.5
 const MIN_TURN_RADIUS := 26.0
 const MIN_DRIVE_FOR_STEER := 0.8
-const MAX_YAW_RATE := deg_to_rad(50.0)
+const MAX_YAW_RATE := deg_to_rad(100.0)
 const CRUISE_STEER_MUL := 1.2
-const MAX_YAW_RATE_BRAKE := deg_to_rad(54.0)
+const MAX_YAW_RATE_BRAKE := deg_to_rad(108.0)
 const STEER_LOW_SPEED_SCALE := 0.55
 ## ブレーキ中はこの割合以上の速度があるときと同等の旋回力を確保する（減速しながら曲がる）
 const BRAKE_STEER_SPEED_FLOOR := 0.6
@@ -148,20 +153,24 @@ func setup(character_id: String, machine_id: String) -> void:
 
 func register_boost_zones(root: Node) -> void:
 	_boost_areas.clear()
-	if root == null:
-		return
-	for child in root.get_children():
-		if child is Area3D:
-			_boost_areas.append(child)
+	_collect_areas(root, _boost_areas)
+
+
+func add_boost_zones(root: Node) -> void:
+	_collect_areas(root, _boost_areas)
 
 
 func register_jump_pads(root: Node) -> void:
 	_jump_areas.clear()
+	_collect_areas(root, _jump_areas)
+
+
+func _collect_areas(root: Node, into: Array[Area3D]) -> void:
 	if root == null:
 		return
 	for child in root.get_children():
 		if child is Area3D:
-			_jump_areas.append(child)
+			into.append(child as Area3D)
 
 
 func configure_respawn_bounds(min_y: float, spawn_pos: Vector3, yaw: float) -> void:
@@ -220,7 +229,7 @@ func _physics_process(delta: float) -> void:
 		velocity = Vector3.ZERO
 		_last_steer = 0.0
 		_wheel_angle = move_toward(_wheel_angle, 0.0, WHEEL_RESPONSE * delta)
-		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		if _charge_held():
 			_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
 			_was_braking = true
 		_update_visual_steer(0.0, delta)
@@ -228,7 +237,7 @@ func _physics_process(delta: float) -> void:
 		_update_camera()
 		return
 
-	var steer := _mouse_steer_amount()
+	var steer := _steer_amount()
 	_last_steer = steer
 	var target_wheel := steer * MAX_WHEEL_ANGLE
 	_wheel_angle = move_toward(_wheel_angle, target_wheel, WHEEL_RESPONSE * delta)
@@ -238,7 +247,7 @@ func _physics_process(delta: float) -> void:
 	if forward.length_squared() > 0.0001:
 		forward = forward.normalized()
 
-	var braking := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	var braking := _charge_held()
 	var boosting := _is_on_boost()
 	var accel := ACCEL * (BOOST_ACCEL_MUL if boosting else 1.0)
 	var speed_cap := BOOST_MAX_SPEED if boosting else MAX_SPEED
@@ -261,9 +270,14 @@ func _physics_process(delta: float) -> void:
 	elif _was_braking and _brake_charge > 0.01:
 		var release_speed := _brake_charge * CHARGE_RELEASE_SPEED_FULL
 		_brake_charge = 0.0
-		_charge_burst_speed = release_speed
-		_charge_burst_time = CHARGE_BURST_HOLD
-		_engine_thrust = release_speed
+		if release_speed > MAX_SPEED:
+			_charge_burst_speed = release_speed
+			_charge_burst_time = CHARGE_BURST_HOLD
+			_engine_thrust = release_speed
+		else:
+			_charge_burst_speed = 0.0
+			_charge_burst_time = 0.0
+			_engine_thrust = maxf(_engine_thrust, release_speed)
 	elif _charge_burst_time > 0.0:
 		_charge_burst_time = maxf(_charge_burst_time - delta, 0.0)
 		_engine_thrust = _charge_burst_speed
@@ -273,7 +287,10 @@ func _physics_process(delta: float) -> void:
 			_engine_thrust = MAX_SPEED
 			_charge_burst_speed = 0.0
 	else:
-		_engine_thrust = minf(_engine_thrust + accel * delta, speed_cap)
+		if not boosting and _engine_thrust > speed_cap:
+			_engine_thrust = move_toward(_engine_thrust, speed_cap, BOOST_COAST_DECEL * delta)
+		else:
+			_engine_thrust = minf(_engine_thrust + accel * delta, speed_cap)
 	_was_braking = braking
 
 	var drive_speed := maxf(velocity.length(), _engine_thrust)
@@ -342,25 +359,50 @@ func display_speed() -> float:
 
 
 func _is_on_boost() -> bool:
-	if _boost_areas.is_empty():
-		return false
-	for area in _boost_areas:
-		if area.overlaps_body(self):
-			return true
-	return false
+	return _is_over_marked_area(_boost_areas)
 
 
 func _is_on_jump_pad() -> bool:
-	if _jump_areas.is_empty():
+	return _is_over_marked_area(_jump_areas)
+
+
+func _is_over_marked_area(areas: Array[Area3D]) -> bool:
+	if areas.is_empty():
 		return false
-	for area in _jump_areas:
+	var pos := Vector2(global_position.x, global_position.z)
+	for area in areas:
+		if area == null or not is_instance_valid(area):
+			continue
+		if area.has_meta("pad_half"):
+			var center: Vector2 = area.get_meta("pad_center")
+			var half: Vector2 = area.get_meta("pad_half")
+			var pad_angle := float(area.get_meta("pad_angle", 0.0))
+			var pad_y: float = float(area.get_meta("pad_y"))
+			var fwd := Vector2(sin(pad_angle), cos(pad_angle))
+			var side := Vector2(fwd.y, -fwd.x)
+			var delta := pos - center
+			if absf(delta.dot(side)) > half.x + 0.8:
+				continue
+			if absf(delta.dot(fwd)) > half.y + 0.8:
+				continue
+			if absf(global_position.y - pad_y) > 4.0:
+				continue
+			return true
 		if area.overlaps_body(self):
 			return true
 	return false
 
 
-func _mouse_steer_amount() -> float:
+func _steer_amount() -> float:
+	var left := Input.is_physical_key_pressed(KEY_A)
+	var right := Input.is_physical_key_pressed(KEY_D)
+	if left or right:
+		return float(left) - float(right)
 	return SteerTuning.steer_from_viewport(get_viewport())
+
+
+func _charge_held() -> bool:
+	return Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_physical_key_pressed(KEY_J)
 
 
 func _update_visual_steer(wheel_angle: float, delta: float) -> void:

@@ -103,6 +103,7 @@ func _build_ui() -> void:
 	_canvas.point_moved.connect(_on_point_moved)
 	_canvas.surface_pad_created.connect(_on_surface_pad_created)
 	_canvas.surface_pad_selected.connect(_on_surface_pad_selected)
+	_canvas.surface_pad_move_started.connect(_on_surface_pad_move_started)
 	body.add_child(_canvas)
 
 	var side := PanelContainer.new()
@@ -155,6 +156,14 @@ func _build_ui() -> void:
 	new_btn.pressed.connect(_on_new_course)
 	new_row.add_child(new_btn)
 
+	side_col.add_child(_section_label("レース"))
+	_lap_spin = _make_spin(1, 99, 1, side_col, "周回数", true)
+	_lap_spin.value_changed.connect(func(_v: float) -> void: _apply_course_meta())
+	_closed_check = CheckBox.new()
+	_closed_check.text = "閉じたループ"
+	_closed_check.toggled.connect(func(_on: bool) -> void: _apply_course_meta())
+	side_col.add_child(_closed_check)
+
 	_debug_hit = CheckBox.new()
 	_debug_hit.text = "当たり判定を表示（試走時）"
 	_debug_hit.button_pressed = GameState.debug_show_collision
@@ -165,6 +174,12 @@ func _build_ui() -> void:
 	_point_spin_x = _make_spin(-200, 200, 0.5, side_col, "位置 X")
 	_point_spin_z = _make_spin(-200, 200, 0.5, side_col, "位置 Z")
 	_point_spin_y = _make_spin(-30, 40, 0.25, side_col, "頂点の高さ")
+	var climb_note := Label.new()
+	climb_note.text = "赤い線の区間は傾きが急すぎて登れません。保存と試走はできます。"
+	climb_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	climb_note.add_theme_font_size_override("font_size", 13)
+	climb_note.modulate = Color(1.0, 0.72, 0.68)
+	side_col.add_child(climb_note)
 
 	side_col.add_child(_section_label("道の横幅"))
 	_default_width_spin = _make_spin(6, 48, 0.5, side_col, "デフォルト幅")
@@ -174,15 +189,7 @@ func _build_ui() -> void:
 	for spin in [_point_spin_x, _point_spin_y, _point_spin_z, _point_spin_w]:
 		spin.value_changed.connect(_on_point_field_changed)
 
-	side_col.add_child(_section_label("コース"))
-	_lap_spin = _make_spin(1, 99, 1, side_col, "周回数")
-	_lap_spin.value_changed.connect(func(_v: float) -> void: _apply_course_meta())
-	_closed_check = CheckBox.new()
-	_closed_check.text = "閉じたループ"
-	_closed_check.toggled.connect(func(_on: bool) -> void: _apply_course_meta())
-	side_col.add_child(_closed_check)
-
-	side_col.add_child(_section_label("床ギミック（キャンバスをドラッグ）"))
+	side_col.add_child(_section_label("床ギミック（空所をドラッグで配置、置いたものはドラッグで移動）"))
 	var pad_row := HBoxContainer.new()
 	side_col.add_child(pad_row)
 	var boost_place := Button.new()
@@ -257,7 +264,7 @@ func _build_ui() -> void:
 	reload_btn.pressed.connect(func() -> void: _load_course(_current_path))
 	file_row.add_child(reload_btn)
 
-	side_col.add_child(_section_label("マウスホイールで拡大・縮小"))
+	side_col.add_child(_section_label("ホイールで拡大・縮小、ホイールボタンをドラッグで移動"))
 
 
 func _section_label(text: String) -> Label:
@@ -267,7 +274,7 @@ func _section_label(text: String) -> Label:
 	return label
 
 
-func _make_spin(min_v: float, max_v: float, step: float, parent: Control, prefix: String = "") -> SpinBox:
+func _make_spin(min_v: float, max_v: float, step: float, parent: Control, prefix: String = "", always_on: bool = false) -> SpinBox:
 	var row := HBoxContainer.new()
 	parent.add_child(row)
 	if prefix != "":
@@ -280,7 +287,7 @@ func _make_spin(min_v: float, max_v: float, step: float, parent: Control, prefix
 	spin.max_value = max_v
 	spin.step = step
 	spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	spin.editable = false
+	spin.editable = always_on
 	row.add_child(spin)
 	return spin
 
@@ -459,6 +466,7 @@ func _clone_course(src: CourseData) -> CourseData:
 		copy.kind = pad.kind
 		copy.center = pad.center
 		copy.half_extents = pad.half_extents
+		copy.angle = pad.angle
 		dst.surface_pads.append(copy)
 	for b in src.branches:
 		if b == null:
@@ -506,6 +514,7 @@ func _sync_ui_from_course() -> void:
 		else:
 			_canvas.branch_points.append(PackedVector3Array())
 	_canvas.closed_loop = _course.closed_loop
+	_canvas.lap_count = _course.lap_count
 	_canvas.main_widths = _course.main_widths.duplicate()
 	_canvas.default_track_width = _default_width()
 	_canvas.branch_widths.clear()
@@ -741,6 +750,7 @@ func _apply_course_meta() -> void:
 	_course.lap_count = int(_lap_spin.value)
 	_course.closed_loop = _closed_check.button_pressed
 	_canvas.closed_loop = _course.closed_loop
+	_canvas.lap_count = _course.lap_count
 	_canvas.queue_redraw()
 
 
@@ -949,6 +959,7 @@ func _clone_pads(src: Array[CourseSurfacePad]) -> Array[CourseSurfacePad]:
 		copy.kind = pad.kind
 		copy.center = pad.center
 		copy.half_extents = pad.half_extents
+		copy.angle = pad.angle
 		out.append(copy)
 	return out
 
@@ -982,6 +993,12 @@ func _on_surface_pad_created(kind: int, center: Vector2, half_extents: Vector2) 
 func _on_surface_pad_selected(index: int) -> void:
 	_canvas.selected_pad = index
 	_canvas.queue_redraw()
+	if index >= 0:
+		_status.text = "本体をドラッグで移動。先端の点で角度"
+
+
+func _on_surface_pad_move_started() -> void:
+	_push_undo_snapshot()
 
 
 func _on_delete_surface_pad() -> void:
@@ -1061,6 +1078,7 @@ func _on_show_width_toggled(on: bool) -> void:
 
 func _sync_canvas_meta() -> void:
 	_canvas.closed_loop = _course.closed_loop
+	_canvas.lap_count = _course.lap_count
 	_canvas.default_track_width = _default_width()
 	_lap_spin.set_value_no_signal(_course.lap_count)
 	_closed_check.set_pressed_no_signal(_course.closed_loop)

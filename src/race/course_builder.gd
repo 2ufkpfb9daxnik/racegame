@@ -16,7 +16,8 @@ const TILE_KIND_RAMP := 3
 const TILE_KIND_SHORTCUT := 4
 const COLOR_TRACK := Color(0.72, 0.62, 0.45)
 const COLOR_BRANCH := Color(0.68, 0.58, 0.42)
-const COLOR_BOOST := Color(0.93, 0.58, 0.16)
+const COLOR_BOOST := Color(1.0, 0.42, 0.05)
+const COLOR_JUMP := Color(0.95, 0.16, 0.2)
 const COLOR_RAMP := Color(0.76, 0.55, 0.35)
 const COLOR_SHORTCUT := Color(0.52, 0.58, 0.72)
 
@@ -125,31 +126,36 @@ static func _paint_surface_pads(cells: Dictionary, pads: Array[CourseSurfacePad]
 		for key: Vector2i in cells.keys():
 			var cx := float(key.x) * CELL_SIZE + CELL_SIZE * 0.5
 			var cz := float(key.y) * CELL_SIZE + CELL_SIZE * 0.5
-			if absf(cx - pad.center.x) > half.x or absf(cz - pad.center.y) > half.y:
+			if not _pad_covers(pad.center, pad.angle, half, Vector2(cx, cz)):
 				continue
 			var cell: TileCell = cells[key]
 			if pad.kind == 1:
 				cell.kind = TILE_KIND_RAMP
-				cell.color = COLOR_RAMP
+				cell.color = COLOR_JUMP
 			else:
 				cell.kind = TILE_KIND_BOOST
 				cell.color = COLOR_BOOST
 
 
-static func _add_surface_pad_areas(parent: Node3D, cells: Dictionary, pads: Array[CourseSurfacePad]) -> void:
-	var old_jump := parent.get_node_or_null("JumpPads")
-	if old_jump != null:
-		old_jump.queue_free()
+static func _add_surface_pad_areas(
+	parent: Node3D,
+	cells: Dictionary,
+	pads: Array[CourseSurfacePad],
+) -> void:
+	_free_named(parent, "JumpPads")
+	_free_named(parent, "SurfaceBoosts")
+	_free_named(parent, "PadVisuals")
 	if pads.is_empty():
 		return
 	var jump_root := Node3D.new()
 	jump_root.name = "JumpPads"
 	parent.add_child(jump_root)
-	var boost_root := parent.get_node_or_null("BoostZones")
-	if boost_root == null:
-		boost_root = Node3D.new()
-		boost_root.name = "BoostZones"
-		parent.add_child(boost_root)
+	var boost_root := Node3D.new()
+	boost_root.name = "SurfaceBoosts"
+	parent.add_child(boost_root)
+	var visual_root := Node3D.new()
+	visual_root.name = "PadVisuals"
+	parent.add_child(visual_root)
 	for pad in pads:
 		if pad == null:
 			continue
@@ -159,28 +165,181 @@ static func _add_surface_pad_areas(parent: Node3D, cells: Dictionary, pads: Arra
 		for key: Vector2i in cells.keys():
 			var cx := float(key.x) * CELL_SIZE + CELL_SIZE * 0.5
 			var cz := float(key.y) * CELL_SIZE + CELL_SIZE * 0.5
-			if absf(cx - pad.center.x) > half.x or absf(cz - pad.center.y) > half.y:
+			if not _pad_covers(pad.center, pad.angle, half, Vector2(cx, cz)):
 				continue
 			var cell: TileCell = cells[key]
 			hits += 1
 			height_sum += cell.height
 		if hits == 0:
 			continue
+		var surface_y := height_sum / float(hits)
+		var fwd := pad.forward()
 		var area := Area3D.new()
 		area.monitoring = true
 		area.monitorable = false
 		area.collision_layer = 0
 		area.collision_mask = 1
-		area.position = Vector3(pad.center.x, height_sum / float(hits) + 1.2, pad.center.y)
+		area.position = Vector3(pad.center.x, surface_y + 1.2, pad.center.y)
+		area.set_meta("pad_center", pad.center)
+		area.set_meta("pad_half", half)
+		area.set_meta("pad_angle", pad.angle)
+		area.set_meta("pad_y", surface_y)
 		var col := CollisionShape3D.new()
 		var box := BoxShape3D.new()
-		box.size = Vector3(half.x * 2.0, 2.4, half.y * 2.0)
+		box.size = Vector3(half.x * 2.0, 3.2, half.y * 2.0)
 		col.shape = box
 		area.add_child(col)
 		if pad.kind == 1:
 			jump_root.add_child(area)
+			_add_jump_pad_visual(visual_root, pad.center, half, fwd, surface_y)
 		else:
 			boost_root.add_child(area)
+			_add_boost_pad_visual(visual_root, pad.center, half, fwd, surface_y)
+
+
+static func _pad_covers(center: Vector2, angle: float, half: Vector2, world: Vector2) -> bool:
+	var fwd := Vector2(sin(angle), cos(angle))
+	var side := Vector2(fwd.y, -fwd.x)
+	var delta := world - center
+	return absf(delta.dot(side)) <= half.x and absf(delta.dot(fwd)) <= half.y
+
+
+static func _free_named(parent: Node, node_name: String) -> void:
+	var existing := parent.get_node_or_null(node_name)
+	if existing != null:
+		existing.free()
+
+
+static func _pad_basis(fwd: Vector2) -> Basis:
+	return Basis().looking_at(Vector3(fwd.x, 0.0, fwd.y), Vector3.UP)
+
+
+static func _marker_material() -> StandardMaterial3D:
+	var mat := StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	return mat
+
+
+static func _add_jump_pad_visual(
+	parent: Node3D,
+	center: Vector2,
+	half: Vector2,
+	fwd: Vector2,
+	surface_y: float,
+) -> void:
+	var length := maxf(half.y, 1.0) * 2.0
+	var width := maxf(half.x, 1.0) * 2.0
+	var ramp_h := 1.15
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var stripes := 6
+	var x := width * 0.5
+	for i in stripes:
+		var z0 := length * 0.5 - length * float(i) / float(stripes)
+		var z1 := length * 0.5 - length * float(i + 1) / float(stripes)
+		var y0 := 0.08 + ramp_h * float(i) / float(stripes)
+		var y1 := 0.08 + ramp_h * float(i + 1) / float(stripes)
+		var col := Color(0.98, 0.88, 0.15) if i % 2 == 0 else Color(0.95, 0.12, 0.16)
+		_add_quad(
+			st,
+			Vector3(-x, y0, z0),
+			Vector3(x, y0, z0),
+			Vector3(x, y1, z1),
+			Vector3(-x, y1, z1),
+			Vector3.UP,
+			col,
+		)
+		_add_quad(
+			st,
+			Vector3(-x, 0.02, z0),
+			Vector3(-x, y0, z0),
+			Vector3(-x, y1, z1),
+			Vector3(-x, 0.02, z1),
+			Vector3(-1, 0, 0),
+			col.darkened(0.25),
+		)
+		_add_quad(
+			st,
+			Vector3(x, y0, z0),
+			Vector3(x, 0.02, z0),
+			Vector3(x, 0.02, z1),
+			Vector3(x, y1, z1),
+			Vector3(1, 0, 0),
+			col.darkened(0.25),
+		)
+	var lip := Color(0.98, 0.95, 0.85)
+	_add_quad(
+		st,
+		Vector3(-x, 0.02, -length * 0.5),
+		Vector3(x, 0.02, -length * 0.5),
+		Vector3(x, 0.08 + ramp_h, -length * 0.5),
+		Vector3(-x, 0.08 + ramp_h, -length * 0.5),
+		Vector3(0, 0, -1),
+		lip,
+	)
+	st.generate_normals()
+	var mesh_inst := MeshInstance3D.new()
+	mesh_inst.mesh = st.commit()
+	mesh_inst.material_override = _marker_material()
+	mesh_inst.position = Vector3(center.x, surface_y, center.y)
+	mesh_inst.basis = _pad_basis(fwd)
+	parent.add_child(mesh_inst)
+	var label := Label3D.new()
+	label.text = "JUMP"
+	label.font_size = 42
+	label.modulate = Color(1.0, 0.95, 0.7)
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.position = Vector3(center.x, surface_y + ramp_h + 1.15, center.y) + Vector3(fwd.x, 0.0, fwd.y) * (length * 0.35)
+	label.outline_modulate = Color(0.15, 0.02, 0.03)
+	label.outline_size = 12
+	parent.add_child(label)
+
+
+static func _add_boost_pad_visual(
+	parent: Node3D,
+	center: Vector2,
+	half: Vector2,
+	fwd: Vector2,
+	surface_y: float,
+) -> void:
+	var length := maxf(half.y, 1.0) * 2.0
+	var width := maxf(half.x, 1.0) * 2.0
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var count := clampi(int(length / 2.4), 3, 12)
+	var y := 0.14
+	var x := width * 0.48
+	for i in count:
+		var z_back := length * 0.5 - length * float(i) / float(count)
+		var z_tip := z_back - length / float(count) * 0.82
+		var col := Color(1.0, 0.82, 0.12) if i % 2 == 0 else Color(1.0, 0.38, 0.02)
+		_add_quad(
+			st,
+			Vector3(-x, y, z_back),
+			Vector3(-x * 0.12, y, z_back),
+			Vector3(0.0, y, z_tip),
+			Vector3(-x, y, z_tip + (z_back - z_tip) * 0.35),
+			Vector3.UP,
+			col,
+		)
+		_add_quad(
+			st,
+			Vector3(x * 0.12, y, z_back),
+			Vector3(x, y, z_back),
+			Vector3(x, y, z_tip + (z_back - z_tip) * 0.35),
+			Vector3(0.0, y, z_tip),
+			Vector3.UP,
+			col,
+		)
+	st.generate_normals()
+	var mesh_inst := MeshInstance3D.new()
+	mesh_inst.mesh = st.commit()
+	mesh_inst.material_override = _marker_material()
+	mesh_inst.position = Vector3(center.x, surface_y, center.y)
+	mesh_inst.basis = _pad_basis(fwd)
+	parent.add_child(mesh_inst)
 
 
 static func _ensure_walls_root(parent: Node3D) -> Node3D:

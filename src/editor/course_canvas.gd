@@ -5,9 +5,12 @@ signal point_selected(index: int)
 signal point_moved(index: int, position: Vector3)
 signal surface_pad_created(kind: int, center: Vector2, half_extents: Vector2)
 signal surface_pad_selected(index: int)
+signal surface_pad_move_started
 
 const GRID_STEP := 2.0
 const POINT_RADIUS := 7.0
+## player_boat.gd の floor_max_angle と同じ。これを超える上りは床として登れない。
+const MAX_CLIMB_ANGLE := deg_to_rad(66.0)
 
 var main_points: PackedVector3Array = PackedVector3Array()
 var main_widths: PackedFloat32Array = PackedFloat32Array()
@@ -15,6 +18,7 @@ var branch_points: Array[PackedVector3Array] = []
 var branch_widths: Array[PackedFloat32Array] = []
 var default_track_width: float = 32.0
 var closed_loop: bool = true
+var lap_count: int = 3
 var edit_branch: int = -1
 var show_all_heights: bool = false
 var show_road_width: bool = true
@@ -28,11 +32,16 @@ var selected_pad: int = -1
 var _selected: int = -1
 var _dragging: bool = false
 var _pad_dragging: bool = false
+var _moving_pad: bool = false
+var _rotating_pad: bool = false
+var _pad_move_undo: bool = false
+var _pad_grab := Vector2.ZERO
 var _pad_anchor := Vector2.ZERO
 var _pad_cursor := Vector2.ZERO
 var _view_min := Vector2(-60, -70)
 var _view_max := Vector2(60, 30)
 var _pan := Vector2.ZERO
+var _panning: bool = false
 var _zoom := 1.0
 
 
@@ -67,6 +76,7 @@ func set_view_from_points(points: PackedVector3Array) -> void:
 	var margin := 18.0
 	_view_min = Vector2(min_x - margin, min_z - margin)
 	_view_max = Vector2(max_x + margin, max_z + margin)
+	_pan = Vector2.ZERO
 	queue_redraw()
 
 
@@ -98,6 +108,10 @@ func _input(event: InputEvent) -> void:
 		var mb := event as InputEventMouseButton
 		if not mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 			_dragging = false
+			_moving_pad = false
+			_rotating_pad = false
+		if not mb.pressed and mb.button_index == MOUSE_BUTTON_MIDDLE:
+			_panning = false
 
 
 func _gui_input(event: InputEvent) -> void:
@@ -113,12 +127,16 @@ func _gui_input(event: InputEvent) -> void:
 			queue_redraw()
 			accept_event()
 			return
+		if mb.button_index == MOUSE_BUTTON_MIDDLE:
+			_panning = mb.pressed
+			accept_event()
+			return
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.pressed:
-				if place_kind >= 0:
-					_pad_dragging = true
-					_pad_anchor = _screen_to_world(mb.position)
-					_pad_cursor = _pad_anchor
+				if _pick_rotate_handle(mb.position):
+					_rotating_pad = true
+					_moving_pad = false
+					_pad_move_undo = false
 					queue_redraw()
 					accept_event()
 					return
@@ -128,6 +146,17 @@ func _gui_input(event: InputEvent) -> void:
 					surface_pad_selected.emit(picked_pad)
 					_selected = -1
 					point_selected.emit(-1)
+					_moving_pad = true
+					_pad_move_undo = false
+					var grabbed := surface_pads[picked_pad]
+					_pad_grab = _screen_to_world(mb.position) - grabbed.center
+					queue_redraw()
+					accept_event()
+					return
+				if place_kind >= 0:
+					_pad_dragging = true
+					_pad_anchor = _screen_to_world(mb.position)
+					_pad_cursor = _pad_anchor
 					queue_redraw()
 					accept_event()
 					return
@@ -138,6 +167,11 @@ func _gui_input(event: InputEvent) -> void:
 				_dragging = idx >= 0
 				queue_redraw()
 				accept_event()
+			elif _rotating_pad or _moving_pad:
+				_rotating_pad = false
+				_moving_pad = false
+				_pad_move_undo = false
+				accept_event()
 			elif _pad_dragging:
 				_pad_dragging = false
 				_finish_pad_drag()
@@ -145,6 +179,31 @@ func _gui_input(event: InputEvent) -> void:
 			elif _dragging and _selected >= 0:
 				_dragging = false
 				accept_event()
+	if event is InputEventMouseMotion and _panning:
+		_pan += event.relative
+		queue_redraw()
+		accept_event()
+		return
+	if event is InputEventMouseMotion and _rotating_pad and selected_pad >= 0 and selected_pad < surface_pads.size():
+		var spinning := surface_pads[selected_pad]
+		if spinning != null:
+			if not _pad_move_undo:
+				surface_pad_move_started.emit()
+				_pad_move_undo = true
+			var to := _screen_to_world(event.position) - spinning.center
+			if to.length_squared() > 0.05:
+				spinning.angle = atan2(to.x, to.y)
+			queue_redraw()
+			accept_event()
+	if event is InputEventMouseMotion and _moving_pad and selected_pad >= 0 and selected_pad < surface_pads.size():
+		var pad := surface_pads[selected_pad]
+		if pad != null:
+			if not _pad_move_undo:
+				surface_pad_move_started.emit()
+				_pad_move_undo = true
+			pad.center = _screen_to_world(event.position) - _pad_grab
+			queue_redraw()
+			accept_event()
 	if event is InputEventMouseMotion and _pad_dragging:
 		_pad_cursor = _screen_to_world(event.position)
 		queue_redraw()
@@ -214,9 +273,23 @@ func _pick_pad(screen: Vector2) -> int:
 		if pad == null:
 			continue
 		var world := _screen_to_world(screen)
-		if absf(world.x - pad.center.x) <= pad.half_extents.x and absf(world.y - pad.center.y) <= pad.half_extents.y:
+		if pad.contains_xz(world):
 			return i
 	return -1
+
+
+func _rotate_handle_world(pad: CourseSurfacePad) -> Vector2:
+	return pad.world_on_plane(Vector2(0.0, pad.half_extents.y + 3.0))
+
+
+func _pick_rotate_handle(screen: Vector2) -> bool:
+	if selected_pad < 0 or selected_pad >= surface_pads.size():
+		return false
+	var pad := surface_pads[selected_pad]
+	if pad == null:
+		return false
+	var handle := _world_to_screen(_rotate_handle_world(pad))
+	return handle.distance_squared_to(screen) <= 14.0 * 14.0
 
 
 func _draw_surface_pads() -> void:
@@ -224,28 +297,52 @@ func _draw_surface_pads() -> void:
 		var pad := surface_pads[i]
 		if pad == null:
 			continue
-		_draw_pad_rect(pad.center, pad.half_extents, pad.kind, i == selected_pad)
+		_draw_pad_rect(pad.center, pad.half_extents, pad.angle, pad.kind, i == selected_pad, i == selected_pad)
 	if _pad_dragging and place_kind >= 0:
 		var center := (_pad_anchor + _pad_cursor) * 0.5
 		var half := (_pad_cursor - _pad_anchor).abs() * 0.5
-		_draw_pad_rect(center, half, place_kind, true)
+		_draw_pad_rect(center, half, 0.0, place_kind, true, false)
 
 
-func _draw_pad_rect(center: Vector2, half: Vector2, kind: int, selected: bool) -> void:
-	var a := _world_to_screen(center + Vector2(-half.x, -half.y))
-	var b := _world_to_screen(center + Vector2(half.x, -half.y))
-	var c := _world_to_screen(center + Vector2(half.x, half.y))
-	var d := _world_to_screen(center + Vector2(-half.x, half.y))
-	var col := Color(1.0, 0.55, 0.12, 0.85) if kind == 0 else Color(0.95, 0.45, 0.35, 0.9)
+func _draw_pad_rect(
+	center: Vector2,
+	half: Vector2,
+	angle: float,
+	kind: int,
+	selected: bool,
+	show_handle: bool,
+) -> void:
+	var fwd := Vector2(sin(angle), cos(angle))
+	var side := Vector2(fwd.y, -fwd.x)
+	var corner := func(sx: float, sz: float) -> Vector2:
+		return _world_to_screen(center + side * half.x * sx + fwd * half.y * sz)
+	var back_left: Vector2 = corner.call(-1.0, -1.0)
+	var back_right: Vector2 = corner.call(1.0, -1.0)
+	var front_right: Vector2 = corner.call(1.0, 1.0)
+	var front_left: Vector2 = corner.call(-1.0, 1.0)
+	var fill := Color(1.0, 0.45, 0.08, 0.38) if kind == 0 else Color(0.95, 0.16, 0.22, 0.48)
 	if selected:
-		col = col.lightened(0.25)
-	draw_line(a, b, col, 3.0)
-	draw_line(b, c, col, 3.0)
-	draw_line(c, d, col, 3.0)
-	draw_line(d, a, col, 3.0)
+		fill.a = minf(fill.a + 0.2, 0.75)
+	draw_colored_polygon(PackedVector2Array([back_left, back_right, front_right, front_left]), fill)
+	var col := Color(1.0, 0.72, 0.2, 0.95) if kind == 0 else Color(1.0, 0.35, 0.32, 0.98)
+	if selected:
+		col = col.lightened(0.2)
+	draw_line(back_left, back_right, col, 3.0)
+	draw_line(back_right, front_right, col, 3.0)
+	draw_line(front_right, front_left, col, 3.0)
+	draw_line(front_left, back_left, col, 3.0)
+	var front_mid := front_left.lerp(front_right, 0.5)
+	draw_line(back_left.lerp(back_right, 0.5), front_mid, Color(1.0, 0.92, 0.35, 0.95), 2.0)
+	if kind == 1:
+		draw_line(back_left.lerp(front_left, 0.33), back_right.lerp(front_right, 0.33), Color(1.0, 0.9, 0.25, 0.9), 2.0)
+		draw_line(back_left.lerp(front_left, 0.66), back_right.lerp(front_right, 0.66), Color(1.0, 0.9, 0.25, 0.9), 2.0)
+	if show_handle:
+		var handle := _world_to_screen(center + fwd * (half.y + 3.0))
+		draw_line(front_mid, handle, Color(0.7, 0.95, 1.0, 0.95), 2.0)
+		draw_circle(handle, 7.0, Color(0.55, 0.9, 1.0, 1.0))
 	var font := ThemeDB.fallback_font
 	var label := "加速" if kind == 0 else "ジャンプ"
-	draw_string(font, (a + c) * 0.5, label, HORIZONTAL_ALIGNMENT_CENTER, -1, 14, col)
+	draw_string(font, (back_left + front_right) * 0.5, label, HORIZONTAL_ALIGNMENT_CENTER, -1, 14, col)
 
 
 func _width_at(index: int, widths: PackedFloat32Array) -> float:
@@ -266,11 +363,14 @@ func _draw() -> void:
 			var col := Color(0.35, 0.55, 0.92, 0.35) if bi % 2 == 0 else Color(0.55, 0.4, 0.9, 0.35)
 			_draw_corridor(branch_points[bi], widths, col)
 	_draw_polyline(main_points, closed_loop, Color(0.85, 0.72, 0.42))
+	_draw_steep_spans(main_points, closed_loop)
+	_draw_start_finish()
 	_draw_main_gimmicks()
 	_draw_surface_pads()
 	for bi in branch_points.size():
 		var col := Color(0.35, 0.55, 0.92) if bi % 2 == 0 else Color(0.55, 0.4, 0.9)
 		_draw_polyline(branch_points[bi], false, col)
+		_draw_steep_spans(branch_points[bi], false)
 	var active := active_points()
 	_draw_handles(active, _selected, edit_branch < 0)
 	if show_all_heights:
@@ -279,6 +379,143 @@ func _draw() -> void:
 			_draw_height_labels(branch_points[bi])
 	if edit_branch >= 0:
 		_draw_inactive_main_handles()
+
+
+func _draw_start_finish() -> void:
+	var font := ThemeDB.fallback_font
+	draw_string(
+		font,
+		Vector2(12, 22),
+		"周回 %d" % lap_count,
+		HORIZONTAL_ALIGNMENT_LEFT,
+		-1,
+		16,
+		Color(0.92, 0.94, 0.96),
+	)
+	if main_points.is_empty():
+		draw_string(
+			font,
+			Vector2(12, 44),
+			"本線の先頭の頂点がスタート／ゴールです",
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1,
+			14,
+			Color(0.75, 0.8, 0.85),
+		)
+		return
+	var p0 := main_points[0]
+	var origin := Vector2(p0.x, p0.z)
+	var fwd := Vector2(0, -1)
+	if main_points.size() >= 2:
+		var delta := Vector2(main_points[1].x - p0.x, main_points[1].z - p0.z)
+		if delta.length_squared() > 0.01:
+			fwd = delta.normalized()
+	var side := Vector2(-fwd.y, fwd.x)
+	var half := _width_at(0, main_widths) * 0.5
+	var left := _world_to_screen(origin + side * half)
+	var right := _world_to_screen(origin - side * half)
+	draw_line(left, right, Color(0.12, 0.85, 0.32), 6.0)
+	for i in 8:
+		if i % 2 != 0:
+			continue
+		var a := left.lerp(right, float(i) / 8.0)
+		var b := left.lerp(right, float(i + 1) / 8.0)
+		draw_line(a, b, Color(0.96, 0.96, 0.96), 6.0)
+	var center := _world_to_screen(origin)
+	var tip := _world_to_screen(origin + fwd * 8.0)
+	draw_line(center, tip, Color(1.0, 0.92, 0.25), 3.0)
+	var back := center - tip
+	if back.length_squared() > 1.0:
+		back = back.normalized()
+		var normal := Vector2(-back.y, back.x)
+		draw_line(tip, tip + back * 14.0 + normal * 7.0, Color(1.0, 0.92, 0.25), 3.0)
+		draw_line(tip, tip + back * 14.0 - normal * 7.0, Color(1.0, 0.92, 0.25), 3.0)
+	draw_string(
+		font,
+		center + Vector2(12, -16),
+		"スタート／ゴール",
+		HORIZONTAL_ALIGNMENT_LEFT,
+		-1,
+		16,
+		Color(0.65, 1.0, 0.72),
+	)
+	draw_string(
+		font,
+		center + Vector2(12, 4),
+		"矢印の向きに走り出します",
+		HORIZONTAL_ALIGNMENT_LEFT,
+		-1,
+		13,
+		Color(1.0, 0.92, 0.5),
+	)
+
+
+func _draw_steep_spans(points: PackedVector3Array, closed: bool) -> void:
+	var count := points.size()
+	if count < 2:
+		return
+	var segment_count := count if closed else count - 1
+	var font := ThemeDB.fallback_font
+	for seg in segment_count:
+		var angle := _span_climb_angle(points, seg, closed)
+		if angle <= MAX_CLIMB_ANGLE:
+			continue
+		var i0 := seg
+		var i1 := (seg + 1) % count
+		var a := _world_to_screen(Vector2(points[i0].x, points[i0].z))
+		var b := _world_to_screen(Vector2(points[i1].x, points[i1].z))
+		draw_line(a, b, Color(1.0, 0.22, 0.24), 6.0)
+		var deg := int(round(rad_to_deg(angle)))
+		draw_string(
+			font,
+			(a + b) * 0.5 + Vector2(8, -8),
+			"登れない %d°" % deg,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1,
+			14,
+			Color(1.0, 0.62, 0.58),
+		)
+
+
+func _span_climb_angle(points: PackedVector3Array, seg: int, closed: bool) -> float:
+	var count := points.size()
+	var i0 := seg
+	var i1 := (seg + 1) % count
+	var i_prev := (seg - 1 + count) % count if closed else maxi(seg - 1, 0)
+	var i_next := (seg + 2) % count if closed else mini(seg + 2, count - 1)
+	var p0 := points[i_prev]
+	var p1 := points[i0]
+	var p2 := points[i1]
+	var p3 := points[i_next]
+	if not closed and i_next == i1:
+		p3 = p2 + (p2 - p1)
+	var worst := 0.0
+	var prev := p1
+	var steps := 8
+	for step in range(1, steps + 1):
+		var t := float(step) / float(steps)
+		var cur := _catmull(p0, p1, p2, p3, t)
+		var rise := cur.y - prev.y
+		var horiz := Vector2(cur.x - prev.x, cur.z - prev.z).length()
+		if rise > 0.2:
+			var ang := PI * 0.5 if horiz < 0.05 else atan2(rise, horiz)
+			worst = maxf(worst, ang)
+		prev = cur
+	return worst
+
+
+func _catmull(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
+	var t2 := t * t
+	var t3 := t2 * t
+	return (
+		0.5
+		* (
+			(2.0 * p1)
+			+ (-p0 + p2) * t
+			+ (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+			+ (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+		)
+	)
 
 
 func _draw_corridor(points: PackedVector3Array, widths: PackedFloat32Array, color: Color) -> void:

@@ -203,6 +203,8 @@ func _spawn_player() -> void:
 		_player.configure_respawn_bounds(_course_min_y, _player.global_position, _player.rotation.y)
 	if _player.has_method("register_boost_zones"):
 		_player.register_boost_zones(get_node_or_null("BoostZones"))
+	if _player.has_method("add_boost_zones"):
+		_player.add_boost_zones(get_node_or_null("SurfaceBoosts"))
 	if _player.has_method("register_jump_pads"):
 		_player.register_jump_pads(get_node_or_null("JumpPads"))
 	_player.set_can_drive(false)
@@ -267,7 +269,7 @@ func _build_hud() -> void:
 	vbox.add_child(_hud_lap)
 
 	var help := Label.new()
-	help.text = "常時アクセル / 左クリック:チャージ / 青線:ショートカット"
+	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJ:チャージ / 青線:ショートカット"
 	help.add_theme_font_size_override("font_size", 18)
 	vbox.add_child(help)
 
