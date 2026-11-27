@@ -1,0 +1,18 @@
+[gd_resource type="Resource" script_class="CourseData" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://race/course_data.gd" id="1"]
+[ext_resource type="Script" path="res://race/course_branch_data.gd" id="1_d12el"]
+
+[resource]
+script = ExtResource("1")
+course_id = "practice"
+display_name = "練習コース"
+lap_count = 3
+closed_loop = true
+samples_per_span = 8
+default_track_width = 32.0
+main_control_points = PackedVector3Array(3.77013, 0, 49.1851, -1.19218, 0, -53.3332, 59.8261, 0, -27.2201)
+main_widths = PackedFloat32Array(32, 32, 32)
+jump_after_control_indices = PackedInt32Array()
+boost_after_control_indices = PackedInt32Array()
+branches = Array[ExtResource("1_d12el")]([])

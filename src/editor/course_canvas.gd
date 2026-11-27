@@ -1,0 +1,386 @@
+class_name CourseCanvas
+extends Control
+
+signal point_selected(index: int)
+signal point_moved(index: int, position: Vector3)
+signal surface_pad_created(kind: int, center: Vector2, half_extents: Vector2)
+signal surface_pad_selected(index: int)
+
+const GRID_STEP := 2.0
+const POINT_RADIUS := 7.0
+
+var main_points: PackedVector3Array = PackedVector3Array()
+var main_widths: PackedFloat32Array = PackedFloat32Array()
+var branch_points: Array[PackedVector3Array] = []
+var branch_widths: Array[PackedFloat32Array] = []
+var default_track_width: float = 32.0
+var closed_loop: bool = true
+var edit_branch: int = -1
+var show_all_heights: bool = false
+var show_road_width: bool = true
+var jump_after_vertex: PackedInt32Array = PackedInt32Array()
+var boost_after_vertex: PackedInt32Array = PackedInt32Array()
+## -1 = 頂点編集, 0 = 加速床, 1 = ジャンプ台
+var place_kind: int = -1
+var surface_pads: Array[CourseSurfacePad] = []
+var selected_pad: int = -1
+
+var _selected: int = -1
+var _dragging: bool = false
+var _pad_dragging: bool = false
+var _pad_anchor := Vector2.ZERO
+var _pad_cursor := Vector2.ZERO
+var _view_min := Vector2(-60, -70)
+var _view_max := Vector2(60, 30)
+var _pan := Vector2.ZERO
+var _zoom := 1.0
+
+
+func _ready() -> void:
+	mouse_filter = Control.MOUSE_FILTER_STOP
+	focus_mode = Control.FOCUS_CLICK
+	resized.connect(func() -> void: queue_redraw())
+
+
+func set_edit_target(branch_index: int) -> void:
+	edit_branch = branch_index
+	clear_interaction_state()
+
+
+func clear_interaction_state() -> void:
+	_selected = -1
+	_dragging = false
+
+
+func set_view_from_points(points: PackedVector3Array) -> void:
+	if points.is_empty():
+		return
+	var min_x := INF
+	var max_x := -INF
+	var min_z := INF
+	var max_z := -INF
+	for p in points:
+		min_x = minf(min_x, p.x)
+		max_x = maxf(max_x, p.x)
+		min_z = minf(min_z, p.z)
+		max_z = maxf(max_z, p.z)
+	var margin := 18.0
+	_view_min = Vector2(min_x - margin, min_z - margin)
+	_view_max = Vector2(max_x + margin, max_z + margin)
+	queue_redraw()
+
+
+func active_points() -> PackedVector3Array:
+	if edit_branch < 0 or edit_branch >= branch_points.size():
+		return main_points
+	return branch_points[edit_branch]
+
+
+func active_widths() -> PackedFloat32Array:
+	if edit_branch < 0 or edit_branch >= branch_widths.size():
+		return main_widths
+	return branch_widths[edit_branch]
+
+
+func _active_mutable() -> PackedVector3Array:
+	return active_points()
+
+
+func _set_active_points(pts: PackedVector3Array) -> void:
+	if edit_branch < 0:
+		main_points = pts
+	else:
+		branch_points[edit_branch] = pts
+
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if not mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			_dragging = false
+
+
+func _gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_zoom = minf(_zoom * 1.1, 4.0)
+			queue_redraw()
+			accept_event()
+			return
+		if mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_zoom = maxf(_zoom / 1.1, 0.35)
+			queue_redraw()
+			accept_event()
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			if mb.pressed:
+				if place_kind >= 0:
+					_pad_dragging = true
+					_pad_anchor = _screen_to_world(mb.position)
+					_pad_cursor = _pad_anchor
+					queue_redraw()
+					accept_event()
+					return
+				var picked_pad := _pick_pad(mb.position)
+				if picked_pad >= 0:
+					selected_pad = picked_pad
+					surface_pad_selected.emit(picked_pad)
+					_selected = -1
+					point_selected.emit(-1)
+					queue_redraw()
+					accept_event()
+					return
+				var idx := _pick_point(mb.position)
+				_selected = idx
+				selected_pad = -1
+				point_selected.emit(_selected)
+				_dragging = idx >= 0
+				queue_redraw()
+				accept_event()
+			elif _pad_dragging:
+				_pad_dragging = false
+				_finish_pad_drag()
+				accept_event()
+			elif _dragging and _selected >= 0:
+				_dragging = false
+				accept_event()
+	if event is InputEventMouseMotion and _pad_dragging:
+		_pad_cursor = _screen_to_world(event.position)
+		queue_redraw()
+		accept_event()
+	if event is InputEventMouseMotion and _dragging and _selected >= 0:
+		var world := _screen_to_world(event.position)
+		var pts := _active_mutable()
+		if _selected < pts.size():
+			var p := pts[_selected]
+			p.x = world.x
+			p.z = world.y
+			pts[_selected] = p
+			_set_active_points(pts)
+			point_moved.emit(_selected, p)
+			queue_redraw()
+			accept_event()
+
+
+func _world_to_screen(world_xz: Vector2) -> Vector2:
+	var span := _view_max - _view_min
+	if span.x <= 0.001 or span.y <= 0.001:
+		return size * 0.5
+	var norm := (world_xz - _view_min) / span
+	var inner := size - Vector2(24, 24)
+	var base := Vector2(12, 12) + Vector2(norm.x, norm.y) * inner
+	var center := size * 0.5
+	return (base - center) * _zoom + center + _pan
+
+
+func _screen_to_world(screen: Vector2) -> Vector2:
+	var center := size * 0.5
+	var base := (screen - center - _pan) / _zoom + center
+	var inner := size - Vector2(24, 24)
+	var norm := (base - Vector2(12, 12)) / inner
+	var span := _view_max - _view_min
+	return _view_min + Vector2(norm.x, norm.y) * span
+
+
+func _pick_point(screen: Vector2) -> int:
+	var pts := active_points()
+	var best := -1
+	var best_d := POINT_RADIUS * POINT_RADIUS * 2.5
+	for i in pts.size():
+		var p := pts[i]
+		var s := _world_to_screen(Vector2(p.x, p.z))
+		var d := s.distance_squared_to(screen)
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+func _finish_pad_drag() -> void:
+	if place_kind < 0:
+		return
+	var half := (_pad_cursor - _pad_anchor).abs() * 0.5
+	if half.x < 1.0 or half.y < 1.0:
+		queue_redraw()
+		return
+	var center := (_pad_anchor + _pad_cursor) * 0.5
+	surface_pad_created.emit(place_kind, center, half)
+
+
+func _pick_pad(screen: Vector2) -> int:
+	for i in range(surface_pads.size() - 1, -1, -1):
+		var pad := surface_pads[i]
+		if pad == null:
+			continue
+		var world := _screen_to_world(screen)
+		if absf(world.x - pad.center.x) <= pad.half_extents.x and absf(world.y - pad.center.y) <= pad.half_extents.y:
+			return i
+	return -1
+
+
+func _draw_surface_pads() -> void:
+	for i in surface_pads.size():
+		var pad := surface_pads[i]
+		if pad == null:
+			continue
+		_draw_pad_rect(pad.center, pad.half_extents, pad.kind, i == selected_pad)
+	if _pad_dragging and place_kind >= 0:
+		var center := (_pad_anchor + _pad_cursor) * 0.5
+		var half := (_pad_cursor - _pad_anchor).abs() * 0.5
+		_draw_pad_rect(center, half, place_kind, true)
+
+
+func _draw_pad_rect(center: Vector2, half: Vector2, kind: int, selected: bool) -> void:
+	var a := _world_to_screen(center + Vector2(-half.x, -half.y))
+	var b := _world_to_screen(center + Vector2(half.x, -half.y))
+	var c := _world_to_screen(center + Vector2(half.x, half.y))
+	var d := _world_to_screen(center + Vector2(-half.x, half.y))
+	var col := Color(1.0, 0.55, 0.12, 0.85) if kind == 0 else Color(0.95, 0.45, 0.35, 0.9)
+	if selected:
+		col = col.lightened(0.25)
+	draw_line(a, b, col, 3.0)
+	draw_line(b, c, col, 3.0)
+	draw_line(c, d, col, 3.0)
+	draw_line(d, a, col, 3.0)
+	var font := ThemeDB.fallback_font
+	var label := "加速" if kind == 0 else "ジャンプ"
+	draw_string(font, (a + c) * 0.5, label, HORIZONTAL_ALIGNMENT_CENTER, -1, 14, col)
+
+
+func _width_at(index: int, widths: PackedFloat32Array) -> float:
+	if index >= 0 and index < widths.size():
+		return widths[index]
+	return default_track_width
+
+
+func _draw() -> void:
+	draw_rect(Rect2(Vector2.ZERO, size), Color(0.09, 0.11, 0.14))
+	_draw_grid()
+	if show_road_width:
+		_draw_corridor(main_points, main_widths, Color(0.85, 0.72, 0.42, 0.35))
+		for bi in branch_points.size():
+			var widths: PackedFloat32Array = (
+				branch_widths[bi] if bi < branch_widths.size() else PackedFloat32Array()
+			)
+			var col := Color(0.35, 0.55, 0.92, 0.35) if bi % 2 == 0 else Color(0.55, 0.4, 0.9, 0.35)
+			_draw_corridor(branch_points[bi], widths, col)
+	_draw_polyline(main_points, closed_loop, Color(0.85, 0.72, 0.42))
+	_draw_main_gimmicks()
+	_draw_surface_pads()
+	for bi in branch_points.size():
+		var col := Color(0.35, 0.55, 0.92) if bi % 2 == 0 else Color(0.55, 0.4, 0.9)
+		_draw_polyline(branch_points[bi], false, col)
+	var active := active_points()
+	_draw_handles(active, _selected, edit_branch < 0)
+	if show_all_heights:
+		_draw_height_labels(main_points)
+		for bi in branch_points.size():
+			_draw_height_labels(branch_points[bi])
+	if edit_branch >= 0:
+		_draw_inactive_main_handles()
+
+
+func _draw_corridor(points: PackedVector3Array, widths: PackedFloat32Array, color: Color) -> void:
+	if points.size() < 2:
+		return
+	for i in points.size() - 1:
+		var p0 := points[i]
+		var p1 := points[i + 1]
+		var delta := Vector2(p1.x - p0.x, p1.z - p0.z)
+		if delta.length_squared() < 0.001:
+			continue
+		var side := Vector2(-delta.y, delta.x).normalized()
+		var half := _width_at(i, widths) * 0.5
+		var a0 := _world_to_screen(Vector2(p0.x, p0.z) + side * half)
+		var a1 := _world_to_screen(Vector2(p1.x, p1.z) + side * half)
+		var b0 := _world_to_screen(Vector2(p0.x, p0.z) - side * half)
+		var b1 := _world_to_screen(Vector2(p1.x, p1.z) - side * half)
+		draw_line(a0, a1, color, 2.0)
+		draw_line(b0, b1, color, 2.0)
+
+
+func _draw_height_labels(points: PackedVector3Array) -> void:
+	var font := ThemeDB.fallback_font
+	var fs := 12
+	for i in points.size():
+		var p := points[i]
+		var s := _world_to_screen(Vector2(p.x, p.z))
+		var text := "Y%.1f" % p.y
+		var col := Color(0.85, 0.92, 1.0) if i != _selected else Color(1.0, 0.9, 0.45)
+		draw_string(font, s + Vector2(9, -6), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, col)
+
+
+func _draw_grid() -> void:
+	var span := _view_max - _view_min
+	var x0 := int(floor(_view_min.x / GRID_STEP)) * int(GRID_STEP)
+	var z0 := int(floor(_view_min.y / GRID_STEP)) * int(GRID_STEP)
+	var x1 := int(ceil(_view_max.x / GRID_STEP)) * int(GRID_STEP)
+	var z1 := int(ceil(_view_max.y / GRID_STEP)) * int(GRID_STEP)
+	var col := Color(0.22, 0.26, 0.32)
+	for x in range(x0, x1 + 1, int(GRID_STEP)):
+		var a := _world_to_screen(Vector2(float(x), _view_min.y))
+		var b := _world_to_screen(Vector2(float(x), _view_max.y))
+		draw_line(a, b, col, 1.0)
+	for z in range(z0, z1 + 1, int(GRID_STEP)):
+		var a := _world_to_screen(Vector2(_view_min.x, float(z)))
+		var b := _world_to_screen(Vector2(_view_max.x, float(z)))
+		draw_line(a, b, col, 1.0)
+
+
+func _draw_polyline(points: PackedVector3Array, closed: bool, color: Color) -> void:
+	if points.size() < 2:
+		return
+	var screen_pts := PackedVector2Array()
+	for p in points:
+		screen_pts.append(_world_to_screen(Vector2(p.x, p.z)))
+	draw_polyline(screen_pts, color, 3.0, false)
+	if closed and screen_pts.size() >= 2:
+		draw_line(screen_pts[0], screen_pts[screen_pts.size() - 1], color * 0.6, 2.0)
+
+
+func _has_vertex_index(arr: PackedInt32Array, index: int) -> bool:
+	for v in arr:
+		if v == index:
+			return true
+	return false
+
+
+func _draw_main_gimmicks() -> void:
+	if main_points.size() < 2 or edit_branch >= 0:
+		return
+	var seg_count := main_points.size() - 1
+	for i in seg_count:
+		_draw_segment_gimmick(i, i + 1)
+	if closed_loop and main_points.size() >= 3:
+		_draw_segment_gimmick(main_points.size() - 1, 0)
+
+
+func _draw_segment_gimmick(i0: int, i1: int) -> void:
+	var p0 := main_points[i0]
+	var p1 := main_points[i1]
+	var a := _world_to_screen(Vector2(p0.x, p0.z))
+	var b := _world_to_screen(Vector2(p1.x, p1.z))
+	if _has_vertex_index(boost_after_vertex, i0):
+		draw_line(a, b, Color(1.0, 0.55, 0.12, 0.95), 5.0)
+	if _has_vertex_index(jump_after_vertex, i0):
+		var mid := (a + b) * 0.5
+		draw_arc(mid, 9.0, 0, TAU, 16, Color(0.95, 0.35, 0.4), 2.5)
+		var font := ThemeDB.fallback_font
+		draw_string(font, mid + Vector2(-6, 4), "J", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(1, 0.85, 0.7))
+
+
+func _draw_inactive_main_handles() -> void:
+	for p in main_points:
+		var s := _world_to_screen(Vector2(p.x, p.z))
+		draw_circle(s, POINT_RADIUS * 0.55, Color(0.85, 0.72, 0.42, 0.35))
+
+
+func _draw_handles(points: PackedVector3Array, selected: int, main_line: bool) -> void:
+	for i in points.size():
+		var s := _world_to_screen(Vector2(points[i].x, points[i].z))
+		var col := Color(0.3, 0.85, 0.45) if main_line else Color(0.45, 0.65, 1.0)
+		if i == selected:
+			col = Color(1.0, 0.85, 0.2)
+		draw_circle(s, POINT_RADIUS, col)
+		draw_circle(s, POINT_RADIUS, Color(0, 0, 0, 0.35), false, 2.0)

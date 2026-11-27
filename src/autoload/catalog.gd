@@ -61,7 +61,8 @@ const MACHINES: Array[Dictionary] = [
 ]
 
 const COURSES: Array[Dictionary] = [
-	{"id": "sample", "name": "サンプルコース", "selectable": true},
+	{"id": "sample", "name": "フィーバーリッジ", "selectable": true},
+	{"id": "practice", "name": "練習コース", "selectable": true},
 ]
 
 
@@ -79,11 +80,61 @@ func find_machine(id: String) -> Dictionary:
 	return MACHINES[3]
 
 
+func discover_course_ids() -> Array[String]:
+	var ids: Array[String] = []
+	var dir := DirAccess.open("res://courses")
+	if dir == null:
+		return ids
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if not dir.current_is_dir() and file_name.ends_with(".tres"):
+			ids.append(file_name.trim_suffix(".tres"))
+		file_name = dir.get_next()
+	dir.list_dir_end()
+	ids.sort()
+	return ids
+
+
+func list_courses() -> Array[Dictionary]:
+	var listed: Dictionary = {}
+	var out: Array[Dictionary] = []
+	for item in COURSES:
+		listed[item.id] = true
+		out.append(item)
+	for id in discover_course_ids():
+		if listed.has(id):
+			continue
+		out.append(_course_entry_from_file(id))
+	return out
+
+
+func _course_entry_from_file(id: String) -> Dictionary:
+	var path := course_resource_path(id)
+	if ResourceLoader.exists(path):
+		var res := load(path)
+		if res is CourseData:
+			var data: CourseData = res
+			var name_text: String = data.display_name if data.display_name != "" else id
+			return {"id": id, "name": name_text, "selectable": true}
+	return {"id": id, "name": id, "selectable": true}
+
+
 func find_course(id: String) -> Dictionary:
 	for item in COURSES:
 		if item.id == id:
 			return item
-	return COURSES[0]
+	var path := course_resource_path(id)
+	if ResourceLoader.exists(path):
+		return _course_entry_from_file(id)
+	var all := list_courses()
+	if all.is_empty():
+		return COURSES[0]
+	return all[0]
+
+
+func course_resource_path(id: String) -> String:
+	return "res://courses/%s.tres" % id
 
 
 func character_image_path(id: String) -> String:
@@ -120,3 +171,19 @@ func _first_image(dir_path: String) -> String:
 	if names.is_empty():
 		return ""
 	return "%s/%s" % [dir_path, names[0]]
+
+
+func load_texture(path: String) -> Texture2D:
+	if path == "":
+		return null
+	if ResourceLoader.exists(path):
+		var loaded = load(path)
+		if loaded is Texture2D:
+			return loaded
+	var abs_path := ProjectSettings.globalize_path(path)
+	if not FileAccess.file_exists(abs_path):
+		return null
+	var image := Image.new()
+	if image.load(abs_path) != OK:
+		return null
+	return ImageTexture.create_from_image(image)

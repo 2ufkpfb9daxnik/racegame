@@ -20,7 +20,7 @@ func _ready() -> void:
 	center.add_child(column)
 
 	var title := Label.new()
-	title.text = "rrace"
+	title.text = "race_fever"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_size_override("font_size", 72)
 	column.add_child(title)
@@ -37,6 +37,18 @@ func _ready() -> void:
 	start_button.add_theme_font_size_override("font_size", 28)
 	start_button.pressed.connect(_on_start_pressed)
 	column.add_child(start_button)
+
+	var editor_button := Button.new()
+	editor_button.text = "コース編集"
+	editor_button.custom_minimum_size = Vector2(240, 44)
+	editor_button.add_theme_font_size_override("font_size", 20)
+	editor_button.pressed.connect(_on_editor_pressed)
+	column.add_child(editor_button)
+
+
+func _on_editor_pressed() -> void:
+	GameState.clear_editor_test_session()
+	get_tree().change_scene_to_file("res://ui/course_editor.tscn")
 
 
 func _on_start_pressed() -> void:

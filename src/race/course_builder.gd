@@ -1,0 +1,882 @@
+class_name CourseBuilder
+extends RefCounted
+
+const WALL_HEIGHT := 4.6
+const WALL_THICK := 0.95
+const WALL_VIS_COLOR := Color(0.58, 0.54, 0.5)
+const TRACK_THICK := 1.35
+const SURFACE_LIP := 0.06
+const JUMP_GAP_LENGTH := 7.5
+const CELL_SIZE := 2.0
+const BRANCH_WALL_GAP := 16.0
+const TILE_KIND_NORMAL := 0
+const TILE_KIND_BRANCH := 1
+const TILE_KIND_BOOST := 2
+const TILE_KIND_RAMP := 3
+const TILE_KIND_SHORTCUT := 4
+const COLOR_TRACK := Color(0.72, 0.62, 0.45)
+const COLOR_BRANCH := Color(0.68, 0.58, 0.42)
+const COLOR_BOOST := Color(0.93, 0.58, 0.16)
+const COLOR_RAMP := Color(0.76, 0.55, 0.35)
+const COLOR_SHORTCUT := Color(0.52, 0.58, 0.72)
+
+
+class TileCell:
+	var height: float = 0.0
+	var kind: int = 0
+	var color: Color = Color(0.72, 0.62, 0.45)
+
+
+class BuildResult:
+	var main_path: PackedVector3Array = PackedVector3Array()
+	var main_widths: PackedFloat32Array = PackedFloat32Array()
+	var branch_paths: Array[PackedVector3Array] = []
+	var start_line_pos: Vector3 = Vector3.ZERO
+	var start_line_forward: Vector3 = Vector3(0, 0, -1)
+	var lap_count: int = 3
+	var course_min_y: float = -2.0
+	var course_max_y: float = 2.0
+
+
+static func build(parent: Node3D, data: CourseData) -> BuildResult:
+	var result := BuildResult.new()
+	if data == null or data.main_control_points.size() < 2:
+		return result
+	result.lap_count = data.lap_count
+
+	var jump_set: Dictionary = {}
+	for idx in data.jump_after_control_indices:
+		jump_set[idx] = true
+	var boost_set: Dictionary = {}
+	for idx in data.boost_after_control_indices:
+		boost_set[idx] = true
+
+	var default_w := data.default_track_width if data.default_track_width > 1.0 else 32.0
+	var main_samples := _sample_path(
+		data.main_control_points,
+		data.main_widths,
+		data.closed_loop,
+		data.samples_per_span,
+		default_w,
+	)
+	result.main_path = main_samples.points
+	result.main_widths = main_samples.widths
+	if data.closed_loop and result.main_path.size() > 1:
+		result.main_path.append(result.main_path[0])
+		if result.main_widths.size() > 0:
+			result.main_widths.append(result.main_widths[0])
+
+	_set_start_line(result, data)
+	_apply_height_bounds(result, data, result.main_path)
+
+	var surface := Node3D.new()
+	surface.name = "TrackSurface"
+	parent.add_child(surface)
+
+	var jump_spans := _compute_jump_spans(result.main_path, data, jump_set)
+	var boost_spans := _compute_boost_spans(result.main_path, data, boost_set)
+	var cells: Dictionary = {}
+	_rasterize_path(result.main_path, result.main_widths, cells, TILE_KIND_NORMAL, jump_spans, default_w)
+	_rasterize_boost_path(
+		result.main_path,
+		result.main_widths,
+		cells,
+		boost_spans,
+		jump_spans,
+		default_w,
+	)
+
+	var walls_root := _ensure_walls_root(parent)
+	var junctions := _collect_branch_junctions(data)
+
+	for span in jump_spans:
+		var a := result.main_path[span.x]
+		var b := result.main_path[mini(span.y + 1, result.main_path.size() - 1)]
+		_add_jump_ramps_tiled(a, b, result.main_widths, span.x, result.main_path.size(), cells)
+
+	for branch in data.branches:
+		if branch == null or branch.control_points.size() < 2:
+			continue
+		var branch_samples := _sample_path(
+			branch.control_points,
+			branch.widths,
+			false,
+			maxi(data.samples_per_span - 1, 4),
+			default_w,
+		)
+		result.branch_paths.append(branch_samples.points)
+		var branch_kind := TILE_KIND_SHORTCUT if branch.is_shortcut else TILE_KIND_BRANCH
+		_rasterize_path(branch_samples.points, branch_samples.widths, cells, branch_kind, [], default_w)
+
+	_paint_surface_pads(cells, data.surface_pads)
+	_build_tile_mesh(surface, cells)
+	_add_boost_zones(parent, result.main_path, result.main_widths, boost_spans, jump_spans, default_w)
+	_add_surface_pad_areas(parent, cells, data.surface_pads)
+	_build_walls_from_cells(walls_root, cells, junctions)
+
+	return result
+
+
+static func _paint_surface_pads(cells: Dictionary, pads: Array[CourseSurfacePad]) -> void:
+	for pad in pads:
+		if pad == null:
+			continue
+		var half := Vector2(maxf(pad.half_extents.x, 1.0), maxf(pad.half_extents.y, 1.0))
+		for key: Vector2i in cells.keys():
+			var cx := float(key.x) * CELL_SIZE + CELL_SIZE * 0.5
+			var cz := float(key.y) * CELL_SIZE + CELL_SIZE * 0.5
+			if absf(cx - pad.center.x) > half.x or absf(cz - pad.center.y) > half.y:
+				continue
+			var cell: TileCell = cells[key]
+			if pad.kind == 1:
+				cell.kind = TILE_KIND_RAMP
+				cell.color = COLOR_RAMP
+			else:
+				cell.kind = TILE_KIND_BOOST
+				cell.color = COLOR_BOOST
+
+
+static func _add_surface_pad_areas(parent: Node3D, cells: Dictionary, pads: Array[CourseSurfacePad]) -> void:
+	var old_jump := parent.get_node_or_null("JumpPads")
+	if old_jump != null:
+		old_jump.queue_free()
+	if pads.is_empty():
+		return
+	var jump_root := Node3D.new()
+	jump_root.name = "JumpPads"
+	parent.add_child(jump_root)
+	var boost_root := parent.get_node_or_null("BoostZones")
+	if boost_root == null:
+		boost_root = Node3D.new()
+		boost_root.name = "BoostZones"
+		parent.add_child(boost_root)
+	for pad in pads:
+		if pad == null:
+			continue
+		var half := Vector2(maxf(pad.half_extents.x, 1.0), maxf(pad.half_extents.y, 1.0))
+		var hits := 0
+		var height_sum := 0.0
+		for key: Vector2i in cells.keys():
+			var cx := float(key.x) * CELL_SIZE + CELL_SIZE * 0.5
+			var cz := float(key.y) * CELL_SIZE + CELL_SIZE * 0.5
+			if absf(cx - pad.center.x) > half.x or absf(cz - pad.center.y) > half.y:
+				continue
+			var cell: TileCell = cells[key]
+			hits += 1
+			height_sum += cell.height
+		if hits == 0:
+			continue
+		var area := Area3D.new()
+		area.monitoring = true
+		area.monitorable = false
+		area.collision_layer = 0
+		area.collision_mask = 1
+		area.position = Vector3(pad.center.x, height_sum / float(hits) + 1.2, pad.center.y)
+		var col := CollisionShape3D.new()
+		var box := BoxShape3D.new()
+		box.size = Vector3(half.x * 2.0, 2.4, half.y * 2.0)
+		col.shape = box
+		area.add_child(col)
+		if pad.kind == 1:
+			jump_root.add_child(area)
+		else:
+			boost_root.add_child(area)
+
+
+static func _ensure_walls_root(parent: Node3D) -> Node3D:
+	var existing := parent.get_node_or_null("TrackWalls")
+	if existing is Node3D:
+		return existing as Node3D
+	var walls_root := Node3D.new()
+	walls_root.name = "TrackWalls"
+	parent.add_child(walls_root)
+	return walls_root
+
+
+static func _collect_branch_junctions(data: CourseData) -> PackedVector3Array:
+	var pts := PackedVector3Array()
+	for branch in data.branches:
+		if branch == null or branch.control_points.is_empty():
+			continue
+		pts.append(branch.control_points[0])
+		pts.append(branch.control_points[branch.control_points.size() - 1])
+	return pts
+
+
+static func _apply_height_bounds(result: BuildResult, data: CourseData, sampled_main: PackedVector3Array) -> void:
+	var min_y := INF
+	var max_y := -INF
+	for p in data.main_control_points:
+		min_y = minf(min_y, p.y)
+		max_y = maxf(max_y, p.y)
+	for branch in data.branches:
+		if branch == null:
+			continue
+		for p in branch.control_points:
+			min_y = minf(min_y, p.y)
+			max_y = maxf(max_y, p.y)
+	for p in sampled_main:
+		min_y = minf(min_y, p.y)
+		max_y = maxf(max_y, p.y)
+	if min_y == INF:
+		min_y = -2.0
+	if max_y == -INF:
+		max_y = 4.0
+	result.course_min_y = min_y
+	result.course_max_y = max_y
+
+
+static func _set_start_line(result: BuildResult, data: CourseData) -> void:
+	if data.main_control_points.is_empty():
+		return
+	result.start_line_pos = data.main_control_points[0]
+	if data.main_control_points.size() >= 2:
+		var next := data.main_control_points[1]
+		var fwd := next - result.start_line_pos
+		fwd.y = 0.0
+		if fwd.length_squared() > 0.0001:
+			result.start_line_forward = fwd.normalized()
+
+
+static func _sample_path(
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	closed: bool,
+	samples_per_span: int,
+	default_width: float = 32.0,
+) -> Dictionary:
+	var out_pts: PackedVector3Array = PackedVector3Array()
+	var out_w: PackedFloat32Array = PackedFloat32Array()
+	var count := points.size()
+	if count < 2:
+		return {"points": out_pts, "widths": out_w}
+
+	var segment_count := count if closed else count - 1
+	for seg in segment_count:
+		var i0 := seg
+		var i1 := (seg + 1) % count
+		var i_prev := (seg - 1 + count) % count if closed else maxi(seg - 1, 0)
+		var i_next: int = (seg + 2) % count if closed else mini(seg + 2, count - 1)
+
+		var p0 := points[i_prev]
+		var p1 := points[i0]
+		var p2 := points[i1]
+		var p3 := points[i_next] if closed or i_next != i1 else points[i1] + (points[i1] - points[i0])
+
+		var w0 := _width_at(widths, i0, default_width)
+		var w1 := _width_at(widths, i1, default_width)
+
+		for step in samples_per_span:
+			if step == samples_per_span and not closed and seg == segment_count - 1:
+				break
+			var t := float(step) / float(samples_per_span)
+			out_pts.append(_catmull_rom(p0, p1, p2, p3, t))
+			out_w.append(lerpf(w0, w1, t))
+
+	if not closed:
+		out_pts.append(points[count - 1])
+		out_w.append(_width_at(widths, count - 1, default_width))
+
+	return {"points": out_pts, "widths": out_w}
+
+
+static func _width_at(widths: PackedFloat32Array, index: int, default: float) -> float:
+	if index >= 0 and index < widths.size():
+		return widths[index]
+	return default
+
+
+static func _catmull_rom(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
+	var t2 := t * t
+	var t3 := t2 * t
+	return (
+		0.5
+		* (
+			(2.0 * p1)
+			+ (-p0 + p2) * t
+			+ (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+			+ (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+		)
+	)
+
+
+static func _compute_boost_spans(
+	points: PackedVector3Array,
+	data: CourseData,
+	boost_control: Dictionary,
+) -> Array[Vector2i]:
+	var spans: Array[Vector2i] = []
+	if boost_control.is_empty() or points.size() < 2:
+		return spans
+	var spp := maxi(data.samples_per_span, 1)
+	var ctrl_n := data.main_control_points.size()
+	if ctrl_n < 2:
+		return spans
+	for ctrl_idx in boost_control.keys():
+		var ci := int(ctrl_idx)
+		if ci < 0 or ci >= ctrl_n:
+			continue
+		if not data.closed_loop and ci >= ctrl_n - 1:
+			continue
+		var start_sample := ci * spp
+		var end_sample := points.size() - 1
+		if ci < ctrl_n - 1:
+			end_sample = mini((ci + 1) * spp, points.size() - 1)
+		if end_sample > start_sample:
+			spans.append(Vector2i(start_sample, end_sample))
+	return spans
+
+
+static func _compute_jump_spans(
+	points: PackedVector3Array,
+	data: CourseData,
+	jump_control: Dictionary,
+) -> Array[Vector2i]:
+	var spans: Array[Vector2i] = []
+	if jump_control.is_empty():
+		return spans
+	var samples_per := data.samples_per_span
+	for ctrl_idx in jump_control.keys():
+		var start_sample := int(ctrl_idx) * samples_per
+		var gap_samples := int(ceili(JUMP_GAP_LENGTH / maxf(_avg_segment_length(points), 0.8)))
+		var end_sample := clampi(start_sample + gap_samples, 0, points.size() - 2)
+		spans.append(Vector2i(start_sample, end_sample))
+	return spans
+
+
+static func _avg_segment_length(points: PackedVector3Array) -> float:
+	var total := 0.0
+	for i in points.size() - 1:
+		total += points[i].distance_to(points[i + 1])
+	if points.size() <= 1:
+		return 4.0
+	return total / float(points.size() - 1)
+
+
+static func _segment_in_jump(spans: Array[Vector2i], index: int) -> bool:
+	for span in spans:
+		if index >= span.x and index < span.y:
+			return true
+	return false
+
+
+static func _rasterize_boost_path(
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	cells: Dictionary,
+	boost_spans: Array[Vector2i],
+	jump_spans: Array[Vector2i],
+	default_width: float,
+) -> void:
+	for span in boost_spans:
+		for i in range(span.x, span.y):
+			if _segment_in_jump(jump_spans, i):
+				continue
+			if i >= points.size() - 1:
+				break
+			var p0 := points[i]
+			var p1 := points[i + 1]
+			var w0 := widths[i] if i < widths.size() else default_width
+			var w1 := widths[i + 1] if i + 1 < widths.size() else w0
+			var seg_len := p0.distance_to(p1)
+			var steps := maxi(int(seg_len / (CELL_SIZE * 0.45)), 1)
+			for s in range(steps + 1):
+				var t := float(s) / float(steps)
+				var p := p0.lerp(p1, t)
+				var w := lerpf(w0, w1, t)
+				_stamp_disc(cells, p, w, TILE_KIND_BOOST)
+
+
+static func _add_boost_zones(
+	parent: Node3D,
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	boost_spans: Array[Vector2i],
+	jump_spans: Array[Vector2i],
+	default_width: float,
+) -> void:
+	var old := parent.get_node_or_null("BoostZones")
+	if old != null:
+		old.queue_free()
+	if boost_spans.is_empty():
+		return
+	var root := Node3D.new()
+	root.name = "BoostZones"
+	parent.add_child(root)
+	for span in boost_spans:
+		for i in range(span.x, span.y):
+			if _segment_in_jump(jump_spans, i) or i >= points.size() - 1:
+				continue
+			var p0 := points[i]
+			var p1 := points[i + 1]
+			var w0 := _width_at(widths, i, default_width)
+			var w1 := _width_at(widths, i + 1, default_width)
+			var seg_w := (w0 + w1) * 0.5
+			var delta := p1 - p0
+			delta.y = 0.0
+			var seg_len := delta.length()
+			if seg_len < 0.2:
+				continue
+			var fwd := delta / seg_len
+			var mid := (p0 + p1) * 0.5 + Vector3(0, 1.25, 0)
+			var area := Area3D.new()
+			area.monitoring = true
+			area.monitorable = false
+			area.collision_layer = 0
+			area.collision_mask = 1
+			area.position = mid
+			area.basis = Basis().looking_at(Vector3(fwd.x, 0.0, fwd.z), Vector3.UP)
+			var col := CollisionShape3D.new()
+			var box := BoxShape3D.new()
+			box.size = Vector3(seg_w * 0.92, 2.4, seg_len + 1.0)
+			col.shape = box
+			area.add_child(col)
+			root.add_child(area)
+
+
+static func _rasterize_path(
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	cells: Dictionary,
+	kind: int,
+	jump_spans: Array[Vector2i],
+	default_width: float = 32.0,
+) -> void:
+	var n := points.size()
+	if n < 2:
+		return
+	for i in n - 1:
+		if _segment_in_jump(jump_spans, i):
+			continue
+		var p0 := points[i]
+		var p1 := points[i + 1]
+		var w0 := widths[i] if i < widths.size() else default_width
+		var w1 := widths[i + 1] if i + 1 < widths.size() else w0
+		var seg_len := p0.distance_to(p1)
+		var steps := maxi(int(seg_len / (CELL_SIZE * 0.45)), 1)
+		for s in range(steps + 1):
+			var t := float(s) / float(steps)
+			var p := p0.lerp(p1, t)
+			var w := lerpf(w0, w1, t)
+			_stamp_disc(cells, p, w, kind)
+
+
+static func _stamp_disc(cells: Dictionary, center: Vector3, width: float, kind: int) -> void:
+	var half := width * 0.5 + CELL_SIZE * 0.15
+	var min_ix := int(floor((center.x - half) / CELL_SIZE))
+	var max_ix := int(floor((center.x + half) / CELL_SIZE))
+	var min_iz := int(floor((center.z - half) / CELL_SIZE))
+	var max_iz := int(floor((center.z + half) / CELL_SIZE))
+	var r2 := half * half
+	for ix in range(min_ix, max_ix + 1):
+		for iz in range(min_iz, max_iz + 1):
+			var cx := float(ix) * CELL_SIZE + CELL_SIZE * 0.5
+			var cz := float(iz) * CELL_SIZE + CELL_SIZE * 0.5
+			var dx := cx - center.x
+			var dz := cz - center.z
+			if dx * dx + dz * dz > r2:
+				continue
+			var key := Vector2i(ix, iz)
+			if not cells.has(key):
+				var cell := TileCell.new()
+				cell.height = center.y
+				cell.kind = kind
+				cell.color = _color_for_kind(kind)
+				cells[key] = cell
+			else:
+				var existing: TileCell = cells[key]
+				if kind == TILE_KIND_NORMAL:
+					existing.height = lerpf(existing.height, center.y, 0.65)
+				else:
+					existing.height = maxf(existing.height, center.y)
+					existing.kind = kind
+					existing.color = _color_for_kind(kind)
+
+
+static func _corner_height(cells: Dictionary, ix: int, iz: int) -> float:
+	var sum := 0.0
+	var n := 0
+	for dx in range(2):
+		for dz in range(2):
+			var key := Vector2i(ix - 1 + dx, iz - 1 + dz)
+			if cells.has(key):
+				var cell: TileCell = cells[key]
+				sum += cell.height
+				n += 1
+	if n == 0:
+		return 0.0
+	return sum / float(n)
+
+
+static func _color_for_kind(kind: int) -> Color:
+	match kind:
+		TILE_KIND_BOOST:
+			return COLOR_BOOST
+		TILE_KIND_SHORTCUT:
+			return COLOR_SHORTCUT
+		TILE_KIND_BRANCH:
+			return COLOR_BRANCH
+		TILE_KIND_RAMP:
+			return COLOR_RAMP
+		_:
+			return COLOR_TRACK
+
+
+static func _build_tile_mesh(parent: Node3D, cells: Dictionary) -> void:
+	if cells.is_empty():
+		return
+
+	var st_vis := SurfaceTool.new()
+	var st_top := SurfaceTool.new()
+	st_vis.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st_top.begin(Mesh.PRIMITIVE_TRIANGLES)
+
+	for key: Vector2i in cells.keys():
+		var ix: int = key.x
+		var iz: int = key.y
+		var cell: TileCell = cells[key]
+		var h00: float = _corner_height(cells, ix, iz)
+		var h10: float = _corner_height(cells, ix + 1, iz)
+		var h11: float = _corner_height(cells, ix + 1, iz + 1)
+		var h01: float = _corner_height(cells, ix, iz + 1)
+		var x0 := float(ix) * CELL_SIZE
+		var z0 := float(iz) * CELL_SIZE
+		var x1 := x0 + CELL_SIZE
+		var z1 := z0 + CELL_SIZE
+		_add_cell_slab(st_vis, st_top, x0, z0, x1, z1, h00, h10, h11, h01, cell.color)
+
+	_add_diagonal_fillers(st_vis, st_top, cells)
+
+	st_vis.generate_normals()
+	st_top.generate_normals()
+	var mesh_vis: ArrayMesh = st_vis.commit()
+	var mesh_top: ArrayMesh = st_top.commit()
+
+	var body := StaticBody3D.new()
+	parent.add_child(body)
+
+	var mesh_inst := MeshInstance3D.new()
+	mesh_inst.mesh = mesh_vis
+	var mat := StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.albedo_color = Color.WHITE
+	mesh_inst.material_override = mat
+	body.add_child(mesh_inst)
+
+	var collision := CollisionShape3D.new()
+	collision.shape = mesh_top.create_trimesh_shape()
+	body.add_child(collision)
+
+
+static func _add_cell_slab(
+	st_vis: SurfaceTool,
+	st_top: SurfaceTool,
+	x0: float,
+	z0: float,
+	x1: float,
+	z1: float,
+	h00: float,
+	h10: float,
+	h11: float,
+	h01: float,
+	color: Color,
+) -> void:
+	var slab := TRACK_THICK - SURFACE_LIP
+	var t00 := h00 + SURFACE_LIP
+	var t10 := h10 + SURFACE_LIP
+	var t11 := h11 + SURFACE_LIP
+	var t01 := h01 + SURFACE_LIP
+	var b00 := h00 - slab
+	var b10 := h10 - slab
+	var b11 := h11 - slab
+	var b01 := h01 - slab
+
+	var v00t := Vector3(x0, t00, z0)
+	var v10t := Vector3(x1, t10, z0)
+	var v11t := Vector3(x1, t11, z1)
+	var v01t := Vector3(x0, t01, z1)
+	_add_quad(st_vis, v00t, v10t, v11t, v01t, Vector3.UP, color)
+	_add_quad(st_top, v00t, v10t, v11t, v01t, Vector3.UP)
+
+	var v00b := Vector3(x0, b00, z0)
+	var v10b := Vector3(x1, b10, z0)
+	var v11b := Vector3(x1, b11, z1)
+	var v01b := Vector3(x0, b01, z1)
+	_add_quad(st_vis, v01b, v11b, v10b, v00b, Vector3.DOWN, color)
+
+	_add_quad(st_vis, v00t, v00b, v10b, v10t, Vector3(-1, 0, 0).normalized(), color)
+	_add_quad(st_vis, v11t, v11b, v01b, v01t, Vector3(1, 0, 0).normalized(), color)
+	_add_quad(st_vis, v01t, v01b, v00b, v00t, Vector3(0, 0, -1).normalized(), color)
+	_add_quad(st_vis, v10t, v10b, v11b, v11t, Vector3(0, 0, 1).normalized(), color)
+
+
+static func _add_quad(
+	st: SurfaceTool,
+	a: Vector3,
+	b: Vector3,
+	c: Vector3,
+	d: Vector3,
+	normal: Vector3,
+	color: Color = Color.WHITE,
+) -> void:
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(a)
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(b)
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(c)
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(a)
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(c)
+	st.set_normal(normal)
+	st.set_color(color)
+	st.add_vertex(d)
+
+
+static func _add_diagonal_fillers(st_vis: SurfaceTool, st_top: SurfaceTool, cells: Dictionary) -> void:
+	## 斜めだけつながったマス目を三角2枚で埋める
+	for key: Vector2i in cells.keys():
+		var ix: int = key.x
+		var iz: int = key.y
+		if not cells.has(Vector2i(ix + 1, iz + 1)):
+			continue
+		var has_horiz: bool = cells.has(Vector2i(ix + 1, iz)) and cells.has(Vector2i(ix, iz + 1))
+		if has_horiz:
+			continue
+		var cell: TileCell = cells[key]
+		var h00: float = _corner_height(cells, ix, iz)
+		var h11: float = _corner_height(cells, ix + 2, iz + 2)
+		var h10: float = _corner_height(cells, ix + 2, iz + 1)
+		var h01: float = _corner_height(cells, ix + 1, iz + 2)
+		var x0 := float(ix) * CELL_SIZE + CELL_SIZE
+		var z0 := float(iz) * CELL_SIZE + CELL_SIZE
+		var x1 := x0 + CELL_SIZE
+		var z1 := z0 + CELL_SIZE
+		var t00 := h00 + SURFACE_LIP
+		var t11 := h11 + SURFACE_LIP
+		var t10 := h10 + SURFACE_LIP
+		var t01 := h01 + SURFACE_LIP
+		var a := Vector3(x0, t00, z0)
+		var c := Vector3(x1, t11, z1)
+		var b := Vector3(x1, t10, z0)
+		var d := Vector3(x0, t01, z1)
+		_add_quad(st_vis, a, b, c, d, Vector3.UP, cell.color)
+		_add_quad(st_top, a, b, c, d, Vector3.UP)
+
+
+static func _duplicate_cells(src: Dictionary) -> Dictionary:
+	var out: Dictionary = {}
+	for key: Vector2i in src.keys():
+		var c: TileCell = src[key]
+		var copy := TileCell.new()
+		copy.height = c.height
+		copy.kind = c.kind
+		copy.color = c.color
+		out[key] = copy
+	return out
+
+
+static func _merge_cells(dst: Dictionary, src: Dictionary) -> void:
+	for key: Vector2i in src.keys():
+		if not dst.has(key):
+			var c: TileCell = src[key]
+			var copy := TileCell.new()
+			copy.height = c.height
+			copy.kind = c.kind
+			copy.color = c.color
+			dst[key] = copy
+		else:
+			var existing: TileCell = dst[key]
+			existing.height = maxf(existing.height, (src[key] as TileCell).height)
+
+
+static func _add_jump_ramps_tiled(
+	takeoff: Vector3,
+	landing: Vector3,
+	widths: PackedFloat32Array,
+	i0: int,
+	n: int,
+	track_cells: Dictionary,
+) -> void:
+	var fwd := landing - takeoff
+	var total := fwd.length()
+	if total < 2.0:
+		return
+	fwd = fwd / total
+	var w_take := widths[i0] if i0 < widths.size() else 10.0
+	var w_land := widths[mini(i0 + 1, n - 1)] if widths.size() > 0 else 10.0
+	var ramp_w := maxf(w_take, w_land)
+	var lip0 := takeoff - fwd * 0.5
+	var lip1 := takeoff + fwd * 2.8
+	var land0 := landing - fwd * 2.6
+	var land1 := landing + fwd * 0.6
+
+	_stamp_segment_line(track_cells, lip0, lip1, ramp_w, TILE_KIND_RAMP)
+	_stamp_segment_line(track_cells, land0, land1, ramp_w, TILE_KIND_RAMP)
+
+
+static func _stamp_segment_line(cells: Dictionary, p0: Vector3, p1: Vector3, width: float, kind: int) -> void:
+	var steps := maxi(int(p0.distance_to(p1) / (CELL_SIZE * 0.45)), 1)
+	for s in range(steps + 1):
+		var t := float(s) / float(steps)
+		_stamp_disc(cells, p0.lerp(p1, t), width, kind)
+
+
+static func _build_walls_from_cells(
+	parent: Node3D,
+	cells: Dictionary,
+	gap_points: PackedVector3Array,
+) -> void:
+	if cells.is_empty():
+		return
+	for key: Vector2i in cells.keys():
+		var ix := key.x
+		var iz := key.y
+		if not cells.has(Vector2i(ix + 1, iz)):
+			_try_add_edge_wall_px(parent, cells, ix, iz, gap_points)
+		if not cells.has(Vector2i(ix - 1, iz)):
+			_try_add_edge_wall_nx(parent, cells, ix, iz, gap_points)
+		if not cells.has(Vector2i(ix, iz + 1)):
+			_try_add_edge_wall_pz(parent, cells, ix, iz, gap_points)
+		if not cells.has(Vector2i(ix, iz - 1)):
+			_try_add_edge_wall_nz(parent, cells, ix, iz, gap_points)
+
+
+static func _wall_edge_open(mid_xz: Vector2, outward: Vector2, gap_points: PackedVector3Array) -> bool:
+	if gap_points.is_empty():
+		return false
+	for jp in gap_points:
+		var jp_xz := Vector2(jp.x, jp.z)
+		if mid_xz.distance_to(jp_xz) > BRANCH_WALL_GAP:
+			continue
+		var to_j := jp_xz - mid_xz
+		if to_j.length_squared() < 0.01:
+			return true
+		if outward.dot(to_j.normalized()) > 0.25:
+			return true
+	return false
+
+
+static func _try_add_edge_wall_px(
+	parent: Node3D,
+	cells: Dictionary,
+	ix: int,
+	iz: int,
+	gap_points: PackedVector3Array,
+) -> void:
+	var x := float(ix + 1) * CELL_SIZE
+	var z0 := float(iz) * CELL_SIZE
+	var z1 := float(iz + 1) * CELL_SIZE
+	var mid := Vector2(x, (z0 + z1) * 0.5)
+	if _wall_edge_open(mid, Vector2(1, 0), gap_points):
+		return
+	var h0 := _corner_height(cells, ix + 1, iz) + SURFACE_LIP
+	var h1 := _corner_height(cells, ix + 1, iz + 1) + SURFACE_LIP
+	var p0 := Vector3(x, h0, z0)
+	var p1 := Vector3(x, h1, z1)
+	_add_wall(parent, p0, p1, Vector3(0, 0, 1), h0, h1)
+
+
+static func _try_add_edge_wall_nx(
+	parent: Node3D,
+	cells: Dictionary,
+	ix: int,
+	iz: int,
+	gap_points: PackedVector3Array,
+) -> void:
+	var x := float(ix) * CELL_SIZE
+	var z0 := float(iz) * CELL_SIZE
+	var z1 := float(iz + 1) * CELL_SIZE
+	var mid := Vector2(x, (z0 + z1) * 0.5)
+	if _wall_edge_open(mid, Vector2(-1, 0), gap_points):
+		return
+	var h0 := _corner_height(cells, ix, iz) + SURFACE_LIP
+	var h1 := _corner_height(cells, ix, iz + 1) + SURFACE_LIP
+	var p0 := Vector3(x, h0, z0)
+	var p1 := Vector3(x, h1, z1)
+	_add_wall(parent, p0, p1, Vector3(0, 0, 1), h0, h1)
+
+
+static func _try_add_edge_wall_pz(
+	parent: Node3D,
+	cells: Dictionary,
+	ix: int,
+	iz: int,
+	gap_points: PackedVector3Array,
+) -> void:
+	var z := float(iz + 1) * CELL_SIZE
+	var x0 := float(ix) * CELL_SIZE
+	var x1 := float(ix + 1) * CELL_SIZE
+	var mid := Vector2((x0 + x1) * 0.5, z)
+	if _wall_edge_open(mid, Vector2(0, 1), gap_points):
+		return
+	var h0 := _corner_height(cells, ix, iz + 1) + SURFACE_LIP
+	var h1 := _corner_height(cells, ix + 1, iz + 1) + SURFACE_LIP
+	var p0 := Vector3(x0, h0, z)
+	var p1 := Vector3(x1, h1, z)
+	_add_wall(parent, p0, p1, Vector3(1, 0, 0), h0, h1)
+
+
+static func _try_add_edge_wall_nz(
+	parent: Node3D,
+	cells: Dictionary,
+	ix: int,
+	iz: int,
+	gap_points: PackedVector3Array,
+) -> void:
+	var z := float(iz) * CELL_SIZE
+	var x0 := float(ix) * CELL_SIZE
+	var x1 := float(ix + 1) * CELL_SIZE
+	var mid := Vector2((x0 + x1) * 0.5, z)
+	if _wall_edge_open(mid, Vector2(0, -1), gap_points):
+		return
+	var h0 := _corner_height(cells, ix, iz) + SURFACE_LIP
+	var h1 := _corner_height(cells, ix + 1, iz) + SURFACE_LIP
+	var p0 := Vector3(x0, h0, z)
+	var p1 := Vector3(x1, h1, z)
+	_add_wall(parent, p0, p1, Vector3(1, 0, 0), h0, h1)
+
+
+static func _add_wall(
+	parent: Node3D,
+	p0: Vector3,
+	p1: Vector3,
+	forward: Vector3,
+	y0: float,
+	y1: float,
+) -> void:
+	var delta := p1 - p0
+	var length := delta.length()
+	if length < 0.05:
+		return
+	var center := (p0 + p1) * 0.5
+	var avg_y: float = (y0 + y1) * 0.5
+	center.y = avg_y + WALL_HEIGHT * 0.5 - 0.1
+
+	var body := StaticBody3D.new()
+	body.position = center
+	body.rotation.y = atan2(forward.x, forward.z)
+	parent.add_child(body)
+
+	var collision := CollisionShape3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = Vector3(WALL_THICK, WALL_HEIGHT, length + 0.06)
+	collision.shape = shape
+	body.add_child(collision)
+
+	var mesh_inst := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = shape.size
+	mesh_inst.mesh = box
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = WALL_VIS_COLOR
+	mat.roughness = 0.88
+	mesh_inst.material_override = mat
+	mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	body.add_child(mesh_inst)

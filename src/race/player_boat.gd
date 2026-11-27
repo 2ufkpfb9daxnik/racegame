@@ -1,14 +1,90 @@
 extends CharacterBody3D
 
 const MAX_SPEED := 18.0
-const ACCEL := 22.0
-const BRAKE := 28.0
-const TURN_SPEED := 2.4
-const DRAG := 4.0
+const ACCEL := 20.0
+const BOOST_ACCEL_MUL := 1.75
+const BOOST_MAX_SPEED := 24.0
+const JUMP_PAD_VY := 14.0
+const JUMP_PAD_LOCK := 0.45
+## 左クリック中、毎秒この分だけ一定で減速する（秒速度）
+const BRAKE_DECEL := 22.0
+## ブレーキ中に溜まるチャージ（0〜1）。離すと速度に換算して解放する。
+const BRAKE_CHARGE_MAX := 1.0
+## 速度に関係なく一定。満速時 0.85/秒 の 2.5 倍（直前の半分）。
+const BRAKE_CHARGE_FILL := 2.125
+## 表示用 km/h 換算（display_speed と同じ係数）
+const SPEED_TO_KMH := 4.2
+## ブレーキしてもこれ以下には落ちない
+const BRAKE_MIN_KMH := 20.0
+const BRAKE_MIN_SPEED := BRAKE_MIN_KMH / SPEED_TO_KMH
+## チャージ 100% 解放時の目標表示速度
+const CHARGE_RELEASE_KMH_FULL := 200.0
+const CHARGE_RELEASE_SPEED_FULL := CHARGE_RELEASE_KMH_FULL / SPEED_TO_KMH
+## 解放速度を維持する時間。その後は BRAKE_DECEL と同じ割合で巡航速度まで落とす。
+const CHARGE_BURST_HOLD := 2.0
+const MAX_WHEEL_ANGLE := deg_to_rad(32.0)
+const WHEEL_RESPONSE := 6.5
+const MIN_TURN_RADIUS := 26.0
+const MIN_DRIVE_FOR_STEER := 0.8
+const MAX_YAW_RATE := deg_to_rad(50.0)
+const CRUISE_STEER_MUL := 1.2
+const MAX_YAW_RATE_BRAKE := deg_to_rad(54.0)
+const STEER_LOW_SPEED_SCALE := 0.55
+## ブレーキ中はこの割合以上の速度があるときと同等の旋回力を確保する（減速しながら曲がる）
+const BRAKE_STEER_SPEED_FLOOR := 0.6
+## ブレーキ＋低速ほど旋回半径を小さく（MIN_TURN_RADIUS に掛ける）
+const BRAKE_TURN_RADIUS_SCALE := 0.34
+const BRAKE_STEER_HIGH := 1.22
+const BRAKE_STEER_LOW := 1.85
+const VISUAL_BANK := 0.22
+const VISUAL_RIDER_LEAN := 0.38
+const GRAVITY := 26.0
+const GROUND_SNAP := 1.15
+## これ以下の段差なら押し上げて乗り越える
+const MAX_AUTO_STEP := 1.45
+## 前方にこれくらいまでは床がなくても飛び出しを手伝う
+const MAX_AUTO_GAP := 7.5
+const MAX_BRIDGE_DROP := 4.2
+const FLOOR_PROBE_FORWARD := 3.2
+const FLOOR_PROBE_UP := 3.0
+const FLOOR_PROBE_DOWN := 8.0
+const GAP_FALL_SOFTEN := 0.28
+const SIDE_COLLISION_RELIEF := 0.82
+const RESPAWN_BELOW_COURSE := 7.0
+const RESPAWN_BELOW_LOCAL := 5.5
+const RESPAWN_AIR_TIME := 1.35
+const RESPAWN_COOLDOWN := 0.75
+const RESPAWN_BACK_DISTANCE := 12.0
+const SAFE_HISTORY_SIZE := 14
+const SAFE_RECORD_STEP := 3.0
+const RESPAWN_RECOVERY_TIME := 1.25
+const RESPAWN_HISTORY_BACK := 5
 
 var finished: bool = false
+var can_drive: bool = false
 var _visual_root: Node3D
+var _rider: Node3D
 var _camera: Camera3D
+var _last_steer: float = 0.0
+var _wheel_angle: float = 0.0
+var _engine_thrust: float = 0.0
+var _visual_base_y := PI
+var _course_min_y: float = -4.0
+var _last_safe_pos := Vector3.ZERO
+var _last_safe_yaw: float = 0.0
+var _off_track_time: float = 0.0
+var _respawn_cooldown: float = 0.0
+var _respawn_recovery: float = 0.0
+var _safe_history: Array[Vector3] = []
+var _safe_yaw_history: Array[float] = []
+var _last_record_pos := Vector3.ZERO
+var _boost_areas: Array[Area3D] = []
+var _jump_areas: Array[Area3D] = []
+var _jump_pad_lock: float = 0.0
+var _brake_charge: float = 0.0
+var _was_braking: bool = false
+var _charge_burst_time: float = 0.0
+var _charge_burst_speed: float = 0.0
 
 
 func setup(character_id: String, machine_id: String) -> void:
@@ -24,9 +100,17 @@ func setup(character_id: String, machine_id: String) -> void:
 		_visual_root.add_child(machine)
 	if rider:
 		_visual_root.add_child(rider)
+		_rider = rider
+
+	# GLB assets face +Z; movement uses -Z (Godot forward).
+	_visual_root.rotation.y = PI
 
 	# Wait one frame so imported meshes have valid transforms/AABBs.
-	await get_tree().process_frame
+	# Rider is simply stood upright on top of the machine (no seat matching).
+	if is_inside_tree():
+		var tree := get_tree()
+		if tree != null:
+			await tree.process_frame
 	if machine and rider:
 		ModelUtil.place_rider_on_vehicle(machine, rider, _visual_root)
 
@@ -34,7 +118,10 @@ func setup(character_id: String, machine_id: String) -> void:
 	var shape := BoxShape3D.new()
 	if machine:
 		var aabb := ModelUtil.local_aabb(machine, _visual_root)
-		shape.size = Vector3(maxf(aabb.size.x, 1.0), maxf(aabb.size.y, 0.6), maxf(aabb.size.z, 1.5))
+		shape.size = (
+			Vector3(maxf(aabb.size.x, 1.0), maxf(aabb.size.y, 0.6), maxf(aabb.size.z, 1.5))
+			* Vector3(SIDE_COLLISION_RELIEF, 1.0, SIDE_COLLISION_RELIEF)
+		)
 		collision.position = aabb.get_center()
 	else:
 		shape.size = Vector3(1.5, 0.8, 3.0)
@@ -42,11 +129,70 @@ func setup(character_id: String, machine_id: String) -> void:
 	collision.shape = shape
 	add_child(collision)
 
+	motion_mode = CharacterBody3D.MOTION_MODE_GROUNDED
+	floor_stop_on_slope = false
+	floor_snap_length = GROUND_SNAP
+	floor_max_angle = deg_to_rad(66.0)
+	floor_block_on_wall = false
+	wall_min_slide_angle = deg_to_rad(8.0)
+	max_slides = 12
+	safe_margin = 0.14
+	up_direction = Vector3.UP
+
 	_camera = Camera3D.new()
 	_camera.current = true
 	add_child(_camera)
-	_camera.position = Vector3(0.0, 4.5, 8.5)
+	_camera.position = Vector3(0.0, 3.0, 5.8)
 	_camera.look_at(global_position + Vector3(0, 1.2, -4.0))
+
+
+func register_boost_zones(root: Node) -> void:
+	_boost_areas.clear()
+	if root == null:
+		return
+	for child in root.get_children():
+		if child is Area3D:
+			_boost_areas.append(child)
+
+
+func register_jump_pads(root: Node) -> void:
+	_jump_areas.clear()
+	if root == null:
+		return
+	for child in root.get_children():
+		if child is Area3D:
+			_jump_areas.append(child)
+
+
+func configure_respawn_bounds(min_y: float, spawn_pos: Vector3, yaw: float) -> void:
+	_course_min_y = min_y
+	_last_safe_pos = spawn_pos
+	_last_safe_yaw = yaw
+	_off_track_time = 0.0
+	_respawn_cooldown = 0.0
+	_respawn_recovery = 0.0
+	_safe_history.clear()
+	_safe_yaw_history.clear()
+	_safe_history.append(spawn_pos)
+	_safe_yaw_history.append(yaw)
+	_last_record_pos = spawn_pos
+
+
+func set_can_drive(enabled: bool) -> void:
+	can_drive = enabled
+	if not enabled:
+		velocity = Vector3.ZERO
+		_engine_thrust = 0.0
+	elif _brake_charge > 0.01:
+		_was_braking = true
+
+
+func brake_charge_ratio() -> float:
+	return clampf(_brake_charge / BRAKE_CHARGE_MAX, 0.0, 1.0)
+
+
+func brake_release_kmh() -> float:
+	return brake_charge_ratio() * CHARGE_RELEASE_KMH_FULL
 
 
 func _instantiate_scene(path: String) -> Node3D:
@@ -64,49 +210,364 @@ func _instantiate_scene(path: String) -> Node3D:
 
 func _physics_process(delta: float) -> void:
 	if finished:
-		velocity = velocity.move_toward(Vector3.ZERO, BRAKE * delta)
+		velocity = velocity.move_toward(Vector3.ZERO, BRAKE_DECEL * delta)
+		_engine_thrust = maxf(_engine_thrust - BRAKE_DECEL * delta, 0.0)
 		move_and_slide()
 		_update_camera()
 		return
 
-	var throttle := 0.0
-	if Input.is_physical_key_pressed(KEY_W) or Input.is_physical_key_pressed(KEY_UP):
-		throttle += 1.0
-	if Input.is_physical_key_pressed(KEY_S) or Input.is_physical_key_pressed(KEY_DOWN):
-		throttle -= 0.55
+	if not can_drive:
+		velocity = Vector3.ZERO
+		_last_steer = 0.0
+		_wheel_angle = move_toward(_wheel_angle, 0.0, WHEEL_RESPONSE * delta)
+		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+			_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
+			_was_braking = true
+		_update_visual_steer(0.0, delta)
+		move_and_slide()
+		_update_camera()
+		return
 
-	var turn := 0.0
-	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
-		turn += 1.0
-	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
-		turn -= 1.0
-
-	if absf(velocity.length()) > 0.4 or throttle > 0.0:
-		rotate_y(turn * TURN_SPEED * delta)
+	var steer := _mouse_steer_amount()
+	_last_steer = steer
+	var target_wheel := steer * MAX_WHEEL_ANGLE
+	_wheel_angle = move_toward(_wheel_angle, target_wheel, WHEEL_RESPONSE * delta)
 
 	var forward := -global_transform.basis.z
 	forward.y = 0.0
-	forward = forward.normalized()
+	if forward.length_squared() > 0.0001:
+		forward = forward.normalized()
 
-	if throttle > 0.0:
-		velocity += forward * ACCEL * throttle * delta
-	elif throttle < 0.0:
-		velocity += forward * BRAKE * throttle * delta
+	var braking := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	var boosting := _is_on_boost()
+	var accel := ACCEL * (BOOST_ACCEL_MUL if boosting else 1.0)
+	var speed_cap := BOOST_MAX_SPEED if boosting else MAX_SPEED
+	if _respawn_recovery > 0.0:
+		_respawn_recovery = maxf(_respawn_recovery - delta, 0.0)
+		_engine_thrust = 0.0
+		_brake_charge = 0.0
+		_charge_burst_time = 0.0
+		_charge_burst_speed = 0.0
+	elif braking:
+		_charge_burst_time = 0.0
+		_charge_burst_speed = 0.0
+		_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
+		_engine_thrust = maxf(_engine_thrust - BRAKE_DECEL * delta, BRAKE_MIN_SPEED)
+		var brake_floor := forward * BRAKE_MIN_SPEED
+		var planar_brake := Vector3(velocity.x, 0.0, velocity.z)
+		planar_brake = planar_brake.move_toward(brake_floor, BRAKE_DECEL * delta)
+		velocity.x = planar_brake.x
+		velocity.z = planar_brake.z
+	elif _was_braking and _brake_charge > 0.01:
+		var release_speed := _brake_charge * CHARGE_RELEASE_SPEED_FULL
+		_brake_charge = 0.0
+		_charge_burst_speed = release_speed
+		_charge_burst_time = CHARGE_BURST_HOLD
+		_engine_thrust = release_speed
+	elif _charge_burst_time > 0.0:
+		_charge_burst_time = maxf(_charge_burst_time - delta, 0.0)
+		_engine_thrust = _charge_burst_speed
+	elif _charge_burst_speed > MAX_SPEED:
+		_engine_thrust = move_toward(_engine_thrust, MAX_SPEED, BRAKE_DECEL * delta)
+		if _engine_thrust <= MAX_SPEED + 0.05:
+			_engine_thrust = MAX_SPEED
+			_charge_burst_speed = 0.0
 	else:
-		velocity = velocity.move_toward(Vector3.ZERO, DRAG * delta)
+		_engine_thrust = minf(_engine_thrust + accel * delta, speed_cap)
+	_was_braking = braking
 
-	if velocity.length() > MAX_SPEED:
-		velocity = velocity.normalized() * MAX_SPEED
+	var drive_speed := maxf(velocity.length(), _engine_thrust)
+	var can_steer := absf(_wheel_angle) > 0.001
+	if can_steer and (drive_speed >= MIN_DRIVE_FOR_STEER or braking):
+		var wheel_ratio := _wheel_angle / MAX_WHEEL_ANGLE
+		var steer_speed := drive_speed
+		var turn_radius := MIN_TURN_RADIUS
+		var max_yaw := MAX_YAW_RATE
+		var speed_factor := clampf(steer_speed / MAX_SPEED, STEER_LOW_SPEED_SCALE, 1.0)
+		var brake_slow := 0.0
+		if braking:
+			steer_speed = maxf(drive_speed, MAX_SPEED * BRAKE_STEER_SPEED_FLOOR)
+			brake_slow = 1.0 - clampf(drive_speed / MAX_SPEED, 0.0, 1.0)
+			turn_radius = lerpf(
+				MIN_TURN_RADIUS * BRAKE_TURN_RADIUS_SCALE,
+				MIN_TURN_RADIUS * 0.9,
+				brake_slow,
+			)
+			max_yaw = MAX_YAW_RATE_BRAKE
+			speed_factor = maxf(clampf(steer_speed / MAX_SPEED, STEER_LOW_SPEED_SCALE, 1.0), BRAKE_STEER_SPEED_FLOOR)
+		var yaw_rate := wheel_ratio * (steer_speed / turn_radius) * speed_factor
+		if braking:
+			yaw_rate *= lerpf(BRAKE_STEER_HIGH, BRAKE_STEER_LOW, brake_slow)
+		else:
+			yaw_rate *= CRUISE_STEER_MUL
+		yaw_rate = clampf(yaw_rate, -max_yaw, max_yaw)
+		rotate_y(yaw_rate * delta)
 
-	velocity.y = 0.0
+	_update_visual_steer(_wheel_angle, delta)
+
+	if _respawn_recovery > 0.0 and is_on_floor():
+		velocity.x = move_toward(velocity.x, 0.0, 14.0 * delta)
+		velocity.z = move_toward(velocity.z, 0.0, 14.0 * delta)
+	else:
+		var planar := forward * _engine_thrust
+		velocity.x = planar.x
+		velocity.z = planar.z
+	if not is_on_floor():
+		velocity.y -= _gravity_for_gap(delta, forward)
+	elif velocity.y < 0.0:
+		velocity.y = 0.0
+	if _jump_pad_lock > 0.0:
+		_jump_pad_lock = maxf(_jump_pad_lock - delta, 0.0)
+	elif is_on_floor() and _is_on_jump_pad():
+		velocity.y = JUMP_PAD_VY
+		_jump_pad_lock = JUMP_PAD_LOCK
 	move_and_slide()
+	_assist_small_steps(forward)
+	_assist_stuck_on_lip(forward)
+
+	var actual_speed := velocity.length()
+	var burst_active := _charge_burst_time > 0.0 or _charge_burst_speed > MAX_SPEED
+	if not burst_active and actual_speed > _engine_thrust * 0.65:
+		_engine_thrust = lerpf(_engine_thrust, actual_speed, clampf(6.0 * delta, 0.0, 1.0))
+	elif not burst_active and get_slide_collision_count() > 0:
+		_apply_wall_slide_velocity(delta)
+	_update_respawn_state(delta)
+	if _needs_respawn():
+		_do_respawn()
 	_update_camera()
+
+
+func display_speed() -> float:
+	return maxf(velocity.length(), _engine_thrust) * 4.2
+
+
+func _is_on_boost() -> bool:
+	if _boost_areas.is_empty():
+		return false
+	for area in _boost_areas:
+		if area.overlaps_body(self):
+			return true
+	return false
+
+
+func _is_on_jump_pad() -> bool:
+	if _jump_areas.is_empty():
+		return false
+	for area in _jump_areas:
+		if area.overlaps_body(self):
+			return true
+	return false
+
+
+func _mouse_steer_amount() -> float:
+	return SteerTuning.steer_from_viewport(get_viewport())
+
+
+func _update_visual_steer(wheel_angle: float, delta: float) -> void:
+	if _visual_root == null:
+		return
+	var ratio := 0.0 if is_zero_approx(MAX_WHEEL_ANGLE) else clampf(wheel_angle / MAX_WHEEL_ANGLE, -1.0, 1.0)
+	var bank := -ratio * VISUAL_BANK
+	var blend := clampf(10.0 * delta, 0.0, 1.0)
+	# ボディの向きにモデルが二重で回らないよう、GLB 向き補正だけ固定する。
+	_visual_root.rotation.y = _visual_base_y
+	_visual_root.rotation.z = lerpf(_visual_root.rotation.z, bank, blend)
+	if _rider:
+		# 操舵角の範囲だけ左右を向く（累積ヨーは加えない）。
+		_rider.rotation.y = wheel_angle * VISUAL_RIDER_LEAN
+
+
+func _touching_vertical_wall() -> bool:
+	for i in get_slide_collision_count():
+		var col := get_slide_collision(i)
+		if col == null:
+			continue
+		var n := col.get_normal()
+		if absf(n.y) < 0.42:
+			return true
+	return false
+
+
+func _update_respawn_state(delta: float) -> void:
+	if _respawn_cooldown > 0.0:
+		_respawn_cooldown = maxf(_respawn_cooldown - delta, 0.0)
+	if is_on_floor():
+		var floor_y: float = _ray_floor_at(global_position)
+		if not is_nan(floor_y) and global_position.y <= floor_y + 4.0:
+			_last_safe_pos = global_position
+			_last_safe_yaw = rotation.y
+			_off_track_time = 0.0
+			if _last_record_pos.distance_squared_to(global_position) >= SAFE_RECORD_STEP * SAFE_RECORD_STEP:
+				_safe_history.append(global_position)
+				_safe_yaw_history.append(rotation.y)
+				if _safe_history.size() > SAFE_HISTORY_SIZE:
+					_safe_history.remove_at(0)
+					_safe_yaw_history.remove_at(0)
+				_last_record_pos = global_position
+	else:
+		_off_track_time += delta
+
+
+func _needs_respawn() -> bool:
+	if not can_drive or finished or _respawn_cooldown > 0.0:
+		return false
+	if global_position.y < _course_min_y - RESPAWN_BELOW_COURSE:
+		return true
+	var floor_y: float = _ray_floor_at(global_position)
+	if not is_nan(floor_y):
+		if global_position.y < floor_y - RESPAWN_BELOW_LOCAL:
+			return true
+	elif _off_track_time >= RESPAWN_AIR_TIME:
+		if global_position.y < _last_safe_pos.y - 3.5:
+			return true
+	return false
+
+
+func _do_respawn() -> void:
+	var respawn_pos: Vector3
+	var respawn_yaw: float
+	if _safe_history.size() >= 2:
+		var back_idx: int = maxi(_safe_history.size() - RESPAWN_HISTORY_BACK, 0)
+		respawn_pos = _safe_history[back_idx]
+		respawn_yaw = _safe_yaw_history[back_idx]
+	else:
+		respawn_pos = _last_safe_pos
+		respawn_yaw = _last_safe_yaw
+
+	var fwd := Vector3(-sin(respawn_yaw), 0.0, -cos(respawn_yaw))
+	respawn_pos -= fwd * RESPAWN_BACK_DISTANCE
+
+	var floor_y: float = _ray_floor_at(respawn_pos)
+	if not is_nan(floor_y):
+		respawn_pos.y = floor_y + 0.65
+	else:
+		respawn_pos.y = _last_safe_pos.y + 0.65
+
+	global_position = respawn_pos
+	rotation.y = respawn_yaw
+	velocity = Vector3.ZERO
+	_engine_thrust = 0.0
+	_brake_charge = 0.0
+	_was_braking = false
+	_charge_burst_time = 0.0
+	_charge_burst_speed = 0.0
+	_wheel_angle = 0.0
+	_respawn_cooldown = RESPAWN_COOLDOWN
+	_respawn_recovery = RESPAWN_RECOVERY_TIME
+	_off_track_time = 0.0
+
+
+func _gravity_for_gap(delta: float, forward: Vector3) -> float:
+	var fall := GRAVITY * delta
+	if forward.length_squared() < 0.0001:
+		return fall
+	if not is_nan(_landing_ahead(forward, MAX_AUTO_GAP)):
+		return fall * GAP_FALL_SOFTEN
+	return fall
+
+
+func _ray_floor_at(xz: Vector3) -> float:
+	var world := get_world_3d()
+	if world == null:
+		return NAN
+	var space := world.direct_space_state
+	var from := xz + Vector3(0.0, FLOOR_PROBE_UP, 0.0)
+	var to := xz + Vector3(0.0, -FLOOR_PROBE_DOWN, 0.0)
+	var query := PhysicsRayQueryParameters3D.create(from, to)
+	query.collide_with_areas = false
+	query.collide_with_bodies = true
+	query.exclude = [get_rid()]
+	var hit := space.intersect_ray(query)
+	if hit.is_empty():
+		return NAN
+	if hit.normal.dot(Vector3.UP) < 0.35:
+		return NAN
+	return float(hit.position.y)
+
+
+func _landing_ahead(forward: Vector3, max_distance: float) -> float:
+	var steps := 5
+	for i in range(1, steps + 1):
+		var dist := lerpf(FLOOR_PROBE_FORWARD * 0.5, max_distance, float(i) / float(steps))
+		var probe := global_position + forward * dist
+		var y: float = _ray_floor_at(probe)
+		if is_nan(y):
+			continue
+		var dy: float = y - global_position.y
+		if dy < -0.4 or dy > MAX_BRIDGE_DROP + MAX_AUTO_STEP:
+			continue
+		return y
+	return NAN
+
+
+func _assist_small_steps(forward: Vector3) -> void:
+	if forward.length_squared() < 0.0001:
+		return
+	if _touching_vertical_wall():
+		return
+	var now_y: float = global_position.y
+	var sampled: float = _ray_floor_at(global_position)
+	if not is_nan(sampled):
+		now_y = sampled
+	var ahead := global_position + forward * FLOOR_PROBE_FORWARD
+	var ahead_y: float = _ray_floor_at(ahead)
+	if is_nan(ahead_y):
+		return
+	var rise: float = ahead_y - now_y
+	if rise <= 0.06 or rise > MAX_AUTO_STEP:
+		return
+	if is_on_floor() or get_slide_collision_count() > 0:
+		global_position.y = lerpf(global_position.y, ahead_y + 0.62, 0.72)
+		if velocity.y < 0.0:
+			velocity.y = 0.0
+
+
+func _assist_stuck_on_lip(forward: Vector3) -> void:
+	if forward.length_squared() < 0.0001:
+		return
+	if _touching_vertical_wall():
+		return
+	var planar_speed := Vector2(velocity.x, velocity.z).length()
+	if _engine_thrust < 4.0 or planar_speed > _engine_thrust * 0.45:
+		return
+	var hop := global_position + forward * 0.55 + Vector3(0.0, MAX_AUTO_STEP, 0.0)
+	var land_y: float = _ray_floor_at(hop)
+	if is_nan(land_y):
+		return
+	var rise: float = land_y - global_position.y
+	if rise <= 0.05 or rise > MAX_AUTO_STEP + 0.25:
+		return
+	global_position.y = land_y + 0.62
+	velocity.y = maxf(velocity.y, 0.0)
+
+
+func _apply_wall_slide_velocity(_delta: float) -> void:
+	for i in get_slide_collision_count():
+		var collision := get_slide_collision(i)
+		if collision == null:
+			continue
+		var normal := collision.get_normal()
+		normal.y = 0.0
+		if normal.length_squared() < 0.0001:
+			continue
+		normal = normal.normalized()
+		var forward := -global_transform.basis.z
+		forward.y = 0.0
+		if forward.length_squared() < 0.0001:
+			continue
+		forward = forward.normalized()
+		var slid := (forward * _engine_thrust).slide(normal)
+		if slid.length_squared() > 0.05:
+			velocity.x = slid.x
+			velocity.z = slid.z
+			move_and_slide()
+			return
 
 
 func _update_camera() -> void:
 	if _camera == null:
 		return
 	var target := global_position + Vector3(0, 1.4, 0)
-	var desired := global_position + global_transform.basis * Vector3(0.0, 4.2, 8.0)
-	_camera.global_position = _camera.global_position.lerp(desired, 0.12)
+	var desired := global_position + global_transform.basis * Vector3(0.0, 3.0, 5.5)
+	_camera.global_position = _camera.global_position.lerp(desired, 0.14)
 	_camera.look_at(target)

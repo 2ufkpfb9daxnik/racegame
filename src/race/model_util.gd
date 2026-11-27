@@ -17,9 +17,11 @@ static func _gather_points(node: Node, to_root: Transform3D, points: Array[Vecto
 	if node is VisualInstance3D:
 		var visual := node as VisualInstance3D
 		var local_aabb: AABB = visual.get_aabb()
-		var xf: Transform3D = to_root * visual.global_transform
-		for i in 8:
-			points.append(xf * local_aabb.get_endpoint(i))
+		# Skip empty / not-yet-ready meshes so framing does not collapse.
+		if local_aabb.size.length_squared() > 0.000001:
+			var xf: Transform3D = to_root * visual.global_transform
+			for i in 8:
+				points.append(xf * local_aabb.get_endpoint(i))
 	for child in node.get_children():
 		_gather_points(child, to_root, points)
 
