@@ -20,7 +20,6 @@ var default_track_width: float = 32.0
 var closed_loop: bool = true
 var lap_count: int = 3
 var edit_branch: int = -1
-var show_all_heights: bool = false
 var show_road_width: bool = true
 var jump_after_vertex: PackedInt32Array = PackedInt32Array()
 var boost_after_vertex: PackedInt32Array = PackedInt32Array()
@@ -168,9 +167,12 @@ func _gui_input(event: InputEvent) -> void:
 				queue_redraw()
 				accept_event()
 			elif _rotating_pad or _moving_pad:
+				var moved_pad := selected_pad
 				_rotating_pad = false
 				_moving_pad = false
 				_pad_move_undo = false
+				if moved_pad >= 0:
+					surface_pad_selected.emit(moved_pad)
 				accept_event()
 			elif _pad_dragging:
 				_pad_dragging = false
@@ -202,6 +204,7 @@ func _gui_input(event: InputEvent) -> void:
 				surface_pad_move_started.emit()
 				_pad_move_undo = true
 			pad.center = _screen_to_world(event.position) - _pad_grab
+			bind_pad_deck(pad, true)
 			queue_redraw()
 			accept_event()
 	if event is InputEventMouseMotion and _pad_dragging:
@@ -297,11 +300,22 @@ func _draw_surface_pads() -> void:
 		var pad := surface_pads[i]
 		if pad == null:
 			continue
-		_draw_pad_rect(pad.center, pad.half_extents, pad.angle, pad.kind, i == selected_pad, i == selected_pad)
+		var state := _deck_draw_state(pad.center, pad.deck_y)
+		_draw_pad_rect(
+			pad.center,
+			pad.half_extents,
+			pad.angle,
+			pad.kind,
+			i == selected_pad,
+			i == selected_pad,
+			state["y"],
+			state["crossing"],
+		)
 	if _pad_dragging and place_kind >= 0:
 		var center := (_pad_anchor + _pad_cursor) * 0.5
 		var half := (_pad_cursor - _pad_anchor).abs() * 0.5
-		_draw_pad_rect(center, half, 0.0, place_kind, true, false)
+		var state := _deck_draw_state(center, INF)
+		_draw_pad_rect(center, half, 0.0, place_kind, true, false, state["y"], state["crossing"])
 
 
 func _draw_pad_rect(
@@ -311,6 +325,8 @@ func _draw_pad_rect(
 	kind: int,
 	selected: bool,
 	show_handle: bool,
+	deck_y: float,
+	crossing: bool,
 ) -> void:
 	var fwd := Vector2(sin(angle), cos(angle))
 	var side := Vector2(fwd.y, -fwd.x)
@@ -342,13 +358,119 @@ func _draw_pad_rect(
 		draw_circle(handle, 7.0, Color(0.55, 0.9, 1.0, 1.0))
 	var font := ThemeDB.fallback_font
 	var label := "加速" if kind == 0 else "ジャンプ"
-	draw_string(font, (back_left + front_right) * 0.5, label, HORIZONTAL_ALIGNMENT_CENTER, -1, 14, col)
+	if not is_inf(deck_y):
+		label += "  Y%.0f" % deck_y
+	var mid := (back_left + front_right) * 0.5
+	draw_string(font, mid + Vector2(-36, -6), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(1.0, 0.96, 0.78))
+	if crossing:
+		draw_string(
+			font,
+			mid + Vector2(-36, 12),
+			"交差：もう一方の道あり",
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1,
+			13,
+			Color(1.0, 0.72, 0.42),
+		)
 
 
 func _width_at(index: int, widths: PackedFloat32Array) -> float:
 	if index >= 0 and index < widths.size():
 		return widths[index]
 	return default_track_width
+
+
+func decks_at(world: Vector2) -> Array[float]:
+	var hits: Array[Dictionary] = []
+	_collect_road_hits(main_points, main_widths, closed_loop, world, hits)
+	for bi in branch_points.size():
+		var widths: PackedFloat32Array = (
+			branch_widths[bi] if bi < branch_widths.size() else PackedFloat32Array()
+		)
+		_collect_road_hits(branch_points[bi], widths, false, world, hits)
+	hits.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["dist"]) < float(b["dist"]))
+	var decks: Array[float] = []
+	for hit in hits:
+		var y := float(hit["y"])
+		var merged := false
+		for existing in decks:
+			if absf(existing - y) <= CourseBuilder.DECK_GAP:
+				merged = true
+				break
+		if not merged:
+			decks.append(y)
+	return decks
+
+
+func bind_pad_deck(pad: CourseSurfacePad, keep_current: bool) -> void:
+	if pad == null:
+		return
+	var decks := decks_at(pad.center)
+	if decks.is_empty():
+		return
+	if keep_current and not is_inf(pad.deck_y):
+		for y in decks:
+			if absf(y - pad.deck_y) <= CourseBuilder.DECK_GAP:
+				pad.deck_y = y
+				return
+	pad.deck_y = decks[0]
+
+
+func alternate_deck_y(pad: CourseSurfacePad) -> float:
+	if pad == null:
+		return INF
+	var decks := decks_at(pad.center)
+	var shown := pad.deck_y
+	if is_inf(shown):
+		if decks.is_empty():
+			return INF
+		shown = decks[0]
+	for y in decks:
+		if absf(y - shown) > CourseBuilder.DECK_GAP:
+			return y
+	return INF
+
+
+func _deck_draw_state(center: Vector2, deck_y: float) -> Dictionary:
+	var decks := decks_at(center)
+	var shown := deck_y
+	if is_inf(shown):
+		shown = decks[0] if not decks.is_empty() else INF
+	var crossing := false
+	if not is_inf(shown):
+		for y in decks:
+			if absf(y - shown) > CourseBuilder.DECK_GAP:
+				crossing = true
+				break
+	return {"y": shown, "crossing": crossing}
+
+
+func _collect_road_hits(
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	closed: bool,
+	world: Vector2,
+	hits: Array[Dictionary],
+) -> void:
+	var count := points.size()
+	if count < 2:
+		return
+	var seg_count := count if closed else count - 1
+	for i in seg_count:
+		var a := points[i]
+		var b := points[(i + 1) % count]
+		var a2 := Vector2(a.x, a.z)
+		var b2 := Vector2(b.x, b.z)
+		var ab := b2 - a2
+		var len2 := ab.length_squared()
+		var t := 0.0
+		if len2 > 0.0001:
+			t = clampf((world - a2).dot(ab) / len2, 0.0, 1.0)
+		var dist := a2.lerp(b2, t).distance_to(world)
+		var half := lerpf(_width_at(i, widths), _width_at((i + 1) % count, widths), t) * 0.5
+		if dist > half + 1.5:
+			continue
+		hits.append({"y": lerpf(a.y, b.y, t), "dist": dist})
 
 
 func _draw() -> void:
@@ -373,10 +495,9 @@ func _draw() -> void:
 		_draw_steep_spans(branch_points[bi], false)
 	var active := active_points()
 	_draw_handles(active, _selected, edit_branch < 0)
-	if show_all_heights:
-		_draw_height_labels(main_points)
-		for bi in branch_points.size():
-			_draw_height_labels(branch_points[bi])
+	_draw_height_labels(main_points)
+	for bi in branch_points.size():
+		_draw_height_labels(branch_points[bi])
 	if edit_branch >= 0:
 		_draw_inactive_main_handles()
 

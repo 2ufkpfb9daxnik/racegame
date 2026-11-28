@@ -1,12 +1,12 @@
 extends CharacterBody3D
 
 const SPEED_TO_KMH := 4.2
-## 直線の巡航。この速度を維持したほうが、チャージの抜き差しより速い。
+## 直線の巡航速度。
 const CRUISE_KMH := 150.0
 const MAX_SPEED := CRUISE_KMH / SPEED_TO_KMH
 const ACCEL := 40.0
 const BOOST_ACCEL_MUL := 1.75
-## 加速床。巡航より速く、チャージ解放（200 km/h）より遅い。
+## 加速床。巡航より速く、チャージ解放（300 km/h）より遅い。
 const BOOST_KMH := 180.0
 const BOOST_MAX_SPEED := BOOST_KMH / SPEED_TO_KMH
 ## 加速床を出たあと、巡航まで戻す速さ（内部速度/秒）
@@ -17,14 +17,16 @@ const JUMP_PAD_LOCK := 0.45
 const BRAKE_DECEL := 22.0
 ## ブレーキ中に溜まるチャージ（0〜1）。離すと速度に換算して解放する。
 const BRAKE_CHARGE_MAX := 1.0
-## 速度に関係なく一定。巡航からブレーキ下限まで減速しきる頃に 100% になる。
-const BRAKE_CHARGE_FILL := 0.71
+## ボタンと操舵角が同時にあるとき、操舵角いっぱいなら毎秒この割合で溜まる。
+const BRAKE_CHARGE_FILL := 0.9
 ## ブレーキしてもこれ以下には落ちない
 const BRAKE_MIN_KMH := 20.0
 const BRAKE_MIN_SPEED := BRAKE_MIN_KMH / SPEED_TO_KMH
-## チャージ 100% 解放時の目標表示速度
-const CHARGE_RELEASE_KMH_FULL := 200.0
-const CHARGE_RELEASE_SPEED_FULL := CHARGE_RELEASE_KMH_FULL / SPEED_TO_KMH
+## 解放速度。少し溜めただけでも巡航と加速床を超え、100% で 300 km/h。
+## 1 未満の乗数で、ゲージ前半の目標速度を持ち上げる。
+const CHARGE_RELEASE_KMH_LOW := 210.0
+const CHARGE_RELEASE_KMH_FULL := 300.0
+const CHARGE_RELEASE_CURVE := 0.55
 ## 巡航を超える解放だけ、この時間だけ速度を維持する。その後は BRAKE_DECEL と同じ割合で巡航まで落とす。
 const CHARGE_BURST_HOLD := 1.0
 const MAX_WHEEL_ANGLE := deg_to_rad(32.0)
@@ -86,6 +88,7 @@ var _last_record_pos := Vector3.ZERO
 var _boost_areas: Array[Area3D] = []
 var _jump_areas: Array[Area3D] = []
 var _jump_pad_lock: float = 0.0
+var _hull_bottom: float = 0.0
 var _brake_charge: float = 0.0
 var _was_braking: bool = false
 var _charge_burst_time: float = 0.0
@@ -133,6 +136,7 @@ func setup(character_id: String, machine_id: String) -> void:
 		collision.position = Vector3(0, 0.4, 0)
 	collision.shape = shape
 	add_child(collision)
+	_hull_bottom = collision.position.y - shape.size.y * 0.5
 
 	motion_mode = CharacterBody3D.MOTION_MODE_GROUNDED
 	floor_stop_on_slope = false
@@ -201,7 +205,17 @@ func brake_charge_ratio() -> float:
 
 
 func brake_release_kmh() -> float:
-	return brake_charge_ratio() * CHARGE_RELEASE_KMH_FULL
+	return _charge_release_kmh(_brake_charge)
+
+
+func _charge_release_kmh(charge: float) -> float:
+	var ratio := clampf(charge / BRAKE_CHARGE_MAX, 0.0, 1.0)
+	var shaped := pow(ratio, CHARGE_RELEASE_CURVE)
+	return lerpf(CHARGE_RELEASE_KMH_LOW, CHARGE_RELEASE_KMH_FULL, shaped)
+
+
+func _charge_release_speed(charge: float) -> float:
+	return _charge_release_kmh(charge) / SPEED_TO_KMH
 
 
 func _instantiate_scene(path: String) -> Node3D:
@@ -230,7 +244,6 @@ func _physics_process(delta: float) -> void:
 		_last_steer = 0.0
 		_wheel_angle = move_toward(_wheel_angle, 0.0, WHEEL_RESPONSE * delta)
 		if _charge_held():
-			_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
 			_was_braking = true
 		_update_visual_steer(0.0, delta)
 		move_and_slide()
@@ -260,7 +273,7 @@ func _physics_process(delta: float) -> void:
 	elif braking:
 		_charge_burst_time = 0.0
 		_charge_burst_speed = 0.0
-		_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
+		_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * _charge_tilt() * delta, BRAKE_CHARGE_MAX)
 		_engine_thrust = maxf(_engine_thrust - BRAKE_DECEL * delta, BRAKE_MIN_SPEED)
 		var brake_floor := forward * BRAKE_MIN_SPEED
 		var planar_brake := Vector3(velocity.x, 0.0, velocity.z)
@@ -268,7 +281,7 @@ func _physics_process(delta: float) -> void:
 		velocity.x = planar_brake.x
 		velocity.z = planar_brake.z
 	elif _was_braking and _brake_charge > 0.01:
-		var release_speed := _brake_charge * CHARGE_RELEASE_SPEED_FULL
+		var release_speed := _charge_release_speed(_brake_charge)
 		_brake_charge = 0.0
 		if release_speed > MAX_SPEED:
 			_charge_burst_speed = release_speed
@@ -341,6 +354,7 @@ func _physics_process(delta: float) -> void:
 	move_and_slide()
 	_assist_small_steps(forward)
 	_assist_stuck_on_lip(forward)
+	_ride_jump_ramp()
 
 	var actual_speed := velocity.length()
 	var burst_active := _charge_burst_time > 0.0 or _charge_burst_speed > MAX_SPEED
@@ -363,10 +377,60 @@ func _is_on_boost() -> bool:
 
 
 func _is_on_jump_pad() -> bool:
-	return _is_over_marked_area(_jump_areas)
+	return _is_over_marked_area(_jump_areas, true)
 
 
-func _is_over_marked_area(areas: Array[Area3D]) -> bool:
+func _charge_tilt() -> float:
+	var from_wheel := 0.0
+	if not is_zero_approx(MAX_WHEEL_ANGLE):
+		from_wheel = absf(_wheel_angle) / MAX_WHEEL_ANGLE
+	return clampf(maxf(absf(_last_steer), from_wheel), 0.0, 1.0)
+
+
+func _ride_jump_ramp() -> void:
+	if _jump_pad_lock > 0.0 or _jump_areas.is_empty():
+		return
+	var pos := Vector2(global_position.x, global_position.z)
+	for area in _jump_areas:
+		if area == null or not is_instance_valid(area) or not area.has_meta("pad_half"):
+			continue
+		if not bool(area.get_meta("pad_launch", false)):
+			continue
+		var center: Vector2 = area.get_meta("pad_center")
+		var half: Vector2 = area.get_meta("pad_half")
+		var pad_angle := float(area.get_meta("pad_angle", 0.0))
+		var pad_y := float(area.get_meta("pad_y"))
+		var ramp_h := float(area.get_meta("pad_ramp_h", 1.35))
+		var fwd := Vector2(sin(pad_angle), cos(pad_angle))
+		var side := Vector2(fwd.y, -fwd.x)
+		var delta := pos - center
+		var along := delta.dot(fwd)
+		if absf(delta.dot(side)) > half.x + 0.6:
+			continue
+		var length := maxf(half.y * 2.0, 0.5)
+		if along < -half.y - 0.35 or along > half.y + 0.45:
+			continue
+		var t := clampf((along + half.y) / length, 0.0, 1.0)
+		var ride_y := pad_y + lerpf(0.05, ramp_h, t) - _hull_bottom
+		if global_position.y > ride_y + 1.6:
+			continue
+		var climb := ramp_h / length
+		var planar := Vector2(velocity.x, velocity.z)
+		var along_speed := planar.dot(fwd)
+		if along_speed < 1.0:
+			along_speed = maxf(along_speed, _engine_thrust * 0.35)
+		_off_track_time = 0.0
+		if t >= 0.9 and along_speed > 1.5:
+			global_position.y = maxf(global_position.y, ride_y)
+			velocity.y = maxf(along_speed * climb, JUMP_PAD_VY)
+			_jump_pad_lock = JUMP_PAD_LOCK
+			return
+		global_position.y = ride_y
+		velocity.y = maxf(along_speed * climb, 0.0)
+		return
+
+
+func _is_over_marked_area(areas: Array[Area3D], skip_launch_pads: bool = false) -> bool:
 	if areas.is_empty():
 		return false
 	var pos := Vector2(global_position.x, global_position.z)
@@ -374,6 +438,8 @@ func _is_over_marked_area(areas: Array[Area3D]) -> bool:
 		if area == null or not is_instance_valid(area):
 			continue
 		if area.has_meta("pad_half"):
+			if skip_launch_pads and bool(area.get_meta("pad_launch", false)):
+				continue
 			var center: Vector2 = area.get_meta("pad_center")
 			var half: Vector2 = area.get_meta("pad_half")
 			var pad_angle := float(area.get_meta("pad_angle", 0.0))
@@ -385,7 +451,13 @@ func _is_over_marked_area(areas: Array[Area3D]) -> bool:
 				continue
 			if absf(delta.dot(fwd)) > half.y + 0.8:
 				continue
-			if absf(global_position.y - pad_y) > 4.0:
+			var ramp_h := float(area.get_meta("pad_ramp_h", 0.0))
+			if area.get_meta("pad_launch", false):
+				if delta.dot(fwd) < half.y * 0.45:
+					continue
+				if global_position.y < pad_y - 1.2 or global_position.y > pad_y + ramp_h + 3.5:
+					continue
+			elif absf(global_position.y - pad_y) > 4.0:
 				continue
 			return true
 		if area.overlaps_body(self):

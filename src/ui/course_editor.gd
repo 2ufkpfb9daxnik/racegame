@@ -16,8 +16,11 @@ var _closed_check: CheckBox
 var _status: Label
 var _selected: int = -1
 var _default_width_spin: SpinBox
-var _show_heights_check: CheckBox
 var _show_width_check: CheckBox
+var _pad_deck_btn: Button
+var _pad_spin_w: SpinBox
+var _pad_spin_d: SpinBox
+var _pad_size_sync: bool = false
 var _jump_after_check: CheckBox
 var _boost_after_check: CheckBox
 var _undo_stack: Array[Dictionary] = []
@@ -206,6 +209,17 @@ func _build_ui() -> void:
 	del_pad.text = "選択した床ギミックを削除"
 	del_pad.pressed.connect(_on_delete_surface_pad)
 	side_col.add_child(del_pad)
+	_pad_deck_btn = Button.new()
+	_pad_deck_btn.text = "もう一方の道へ移す"
+	_pad_deck_btn.visible = false
+	_pad_deck_btn.pressed.connect(_on_switch_pad_deck)
+	side_col.add_child(_pad_deck_btn)
+	_pad_spin_w = _make_spin(1, 400, 0.5, side_col, "横幅")
+	_pad_spin_d = _make_spin(1, 400, 0.5, side_col, "奥行き")
+	_pad_spin_w.value_changed.connect(_on_pad_size_changed)
+	_pad_spin_d.value_changed.connect(_on_pad_size_changed)
+	_pad_spin_w.get_parent().visible = false
+	_pad_spin_d.get_parent().visible = false
 
 	var tool_row := HBoxContainer.new()
 	side_col.add_child(tool_row)
@@ -220,10 +234,6 @@ func _build_ui() -> void:
 
 	var view_row := HBoxContainer.new()
 	side_col.add_child(view_row)
-	_show_heights_check = CheckBox.new()
-	_show_heights_check.text = "高さを表示"
-	_show_heights_check.toggled.connect(_on_show_heights_toggled)
-	view_row.add_child(_show_heights_check)
 	_show_width_check = CheckBox.new()
 	_show_width_check.text = "道幅を表示"
 	_show_width_check.button_pressed = true
@@ -467,6 +477,7 @@ func _clone_course(src: CourseData) -> CourseData:
 		copy.center = pad.center
 		copy.half_extents = pad.half_extents
 		copy.angle = pad.angle
+		copy.deck_y = pad.deck_y
 		dst.surface_pads.append(copy)
 	for b in src.branches:
 		if b == null:
@@ -527,8 +538,6 @@ func _sync_ui_from_course() -> void:
 	_lap_spin.set_value_no_signal(_course.lap_count)
 	_closed_check.set_pressed_no_signal(_course.closed_loop)
 	_default_width_spin.set_value_no_signal(_default_width())
-	if _show_heights_check != null:
-		_canvas.show_all_heights = _show_heights_check.button_pressed
 	if _show_width_check != null:
 		_canvas.show_road_width = _show_width_check.button_pressed
 	_selected = -1
@@ -947,6 +956,7 @@ func _on_undo() -> void:
 	_select_path_option(_canvas.edit_branch)
 	_sync_canvas_meta()
 	_refresh_point_fields()
+	_refresh_pad_deck_ui()
 	_status.text = "元に戻しました"
 
 
@@ -960,6 +970,7 @@ func _clone_pads(src: Array[CourseSurfacePad]) -> Array[CourseSurfacePad]:
 		copy.center = pad.center
 		copy.half_extents = pad.half_extents
 		copy.angle = pad.angle
+		copy.deck_y = pad.deck_y
 		out.append(copy)
 	return out
 
@@ -982,19 +993,106 @@ func _on_surface_pad_created(kind: int, center: Vector2, half_extents: Vector2) 
 	pad.kind = kind
 	pad.center = center
 	pad.half_extents = half_extents
+	_canvas.bind_pad_deck(pad, false)
 	_course.surface_pads.append(pad)
 	_canvas.surface_pads = _course.surface_pads
 	_canvas.selected_pad = _course.surface_pads.size() - 1
 	_canvas.queue_redraw()
+	_refresh_pad_deck_ui()
 	var label := "加速床" if kind == 0 else "ジャンプ台"
-	_status.text = "%sを配置しました" % label
+	if is_inf(pad.deck_y):
+		_status.text = "%sを配置しました" % label
+	elif is_inf(_canvas.alternate_deck_y(pad)):
+		_status.text = "%sを Y%.0f の道に配置しました" % [label, pad.deck_y]
+	else:
+		_status.text = "%sを Y%.0f の道に配置しました。交差しているので、ボタンでもう一方へ移せます" % [label, pad.deck_y]
 
 
 func _on_surface_pad_selected(index: int) -> void:
 	_canvas.selected_pad = index
 	_canvas.queue_redraw()
-	if index >= 0:
-		_status.text = "本体をドラッグで移動。先端の点で角度"
+	_refresh_pad_deck_ui()
+	if index < 0 or _course == null or index >= _course.surface_pads.size():
+		return
+	var pad := _course.surface_pads[index]
+	var alt := _canvas.alternate_deck_y(pad)
+	if is_inf(alt):
+		_status.text = "Y%.0f の道。本体をドラッグで移動。先端の点で角度" % pad.deck_y
+	else:
+		_status.text = "Y%.0f の道。交差しているので、ボタンで Y%.0f へ移せます" % [pad.deck_y, alt]
+
+
+func _on_switch_pad_deck() -> void:
+	if _course == null:
+		return
+	var index := _canvas.selected_pad
+	if index < 0 or index >= _course.surface_pads.size():
+		return
+	var pad := _course.surface_pads[index]
+	var alt := _canvas.alternate_deck_y(pad)
+	if is_inf(alt):
+		_status.text = "この位置では道は重なっていません"
+		_refresh_pad_deck_ui()
+		return
+	_push_undo_snapshot()
+	pad.deck_y = alt
+	_canvas.queue_redraw()
+	_refresh_pad_deck_ui()
+	_status.text = "床ギミックを Y%.0f の道へ移しました" % pad.deck_y
+
+
+func _refresh_pad_deck_ui() -> void:
+	_refresh_pad_size_ui()
+	if _pad_deck_btn == null:
+		return
+	var index := _canvas.selected_pad
+	if _course == null or index < 0 or index >= _course.surface_pads.size():
+		_pad_deck_btn.visible = false
+		return
+	var alt := _canvas.alternate_deck_y(_course.surface_pads[index])
+	if is_inf(alt):
+		_pad_deck_btn.visible = false
+		return
+	_pad_deck_btn.visible = true
+	_pad_deck_btn.text = "Y %.0f の道へ移す" % alt
+
+
+func _selected_surface_pad() -> CourseSurfacePad:
+	if _course == null:
+		return null
+	var index := _canvas.selected_pad
+	if index < 0 or index >= _course.surface_pads.size():
+		return null
+	return _course.surface_pads[index]
+
+
+func _refresh_pad_size_ui() -> void:
+	if _pad_spin_w == null or _pad_spin_d == null:
+		return
+	var pad := _selected_surface_pad()
+	var shown := pad != null
+	_pad_spin_w.get_parent().visible = shown
+	_pad_spin_d.get_parent().visible = shown
+	_pad_spin_w.editable = shown
+	_pad_spin_d.editable = shown
+	if pad == null:
+		return
+	_pad_size_sync = true
+	_pad_spin_w.set_value_no_signal(pad.half_extents.x * 2.0)
+	_pad_spin_d.set_value_no_signal(pad.half_extents.y * 2.0)
+	_pad_size_sync = false
+
+
+func _on_pad_size_changed(_v: float) -> void:
+	if _pad_size_sync:
+		return
+	var pad := _selected_surface_pad()
+	if pad == null:
+		return
+	_push_undo_snapshot()
+	pad.half_extents = Vector2(float(_pad_spin_w.value) * 0.5, float(_pad_spin_d.value) * 0.5)
+	_canvas.queue_redraw()
+	_status.text = "横幅 %.1fm、奥行き %.1fm" % [_pad_spin_w.value, _pad_spin_d.value]
 
 
 func _on_surface_pad_move_started() -> void:
@@ -1013,6 +1111,7 @@ func _on_delete_surface_pad() -> void:
 	_canvas.surface_pads = _course.surface_pads
 	_canvas.selected_pad = -1
 	_canvas.queue_redraw()
+	_refresh_pad_deck_ui()
 	_status.text = "床ギミックを削除しました"
 
 
@@ -1064,11 +1163,6 @@ func _on_apply_default_width_all() -> void:
 	_refresh_point_fields()
 	_canvas.queue_redraw()
 	_status.text = "道幅 %.1fm を全頂点に適用" % w
-
-
-func _on_show_heights_toggled(on: bool) -> void:
-	_canvas.show_all_heights = on
-	_canvas.queue_redraw()
 
 
 func _on_show_width_toggled(on: bool) -> void:

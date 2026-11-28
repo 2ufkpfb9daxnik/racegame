@@ -1,8 +1,24 @@
-[gd_resource type="Resource" script_class="CourseData" load_steps=4 format=3]
+[gd_resource type="Resource" script_class="CourseData" load_steps=6 format=3]
 
 [ext_resource type="Script" path="res://race/course_branch_data.gd" id="1_sjyjm"]
 [ext_resource type="Script" path="res://race/course_data.gd" id="2_7kn1t"]
 [ext_resource type="Script" path="res://race/course_surface_pad.gd" id="3_7kn1t"]
+
+[sub_resource type="Resource" id="Resource_7kn1t"]
+script = ExtResource("3_7kn1t")
+kind = 0
+center = Vector2(149.945, 95.5848)
+half_extents = Vector2(11.8327, 6.60518)
+angle = 0.542082
+deck_y = inf
+
+[sub_resource type="Resource" id="Resource_pykms"]
+script = ExtResource("3_7kn1t")
+kind = 1
+center = Vector2(160.32, -86.5788)
+half_extents = Vector2(13.7778, 9.73394)
+angle = -1.99858
+deck_y = 6.47765
 
 [resource]
 script = ExtResource("2_7kn1t")
@@ -12,9 +28,9 @@ lap_count = 3
 closed_loop = true
 samples_per_span = 8
 default_track_width = 32.0
-main_control_points = PackedVector3Array(-205.076, 0, 10.4334, -104.817, 0, -109.435, -50.9023, 0, -162.77, 6.58242, 0, -181.639, 70.3026, 0, -191.078, 98.3752, 0, -155.683, 58.7171, 0, -97.6369, -53.573, 0, -51.8604, -109.272, 0, -6.08392, -89.6663, 0, 24.5911, -61.7989, 0, 36.0799, -8.99902, 0, 38.9419, 16.7773, 0, 21.7697, 25.743, 0, 11.3772, 42.2301, 0, 5.71417, 59.8072, 0, 3.93716, 74.313, 0, 11.8491, 93.4827, 0, 12.5232, 105.95, 0, 3.35455, 118.427, 0, -7.9716, 140.261, 0, -18.3539, 164.323, 0, -21.1854, 191.95, 0, -47.6131, 208.883, 0, -71.2092, 204.427, 0, -136.335, 134.914, 0, -145.773, 161.65, 0, -228.359, 242.303, 0, -206.651, 282.852, 0, -101.884, 223.588, 0, 24.5911, 119.318, 0, 45.8276, 84.1161, 0, 131.246, -7.23104, 0, 91.6041, -178.785, 0, 89.2445)
-main_widths = PackedFloat32Array(32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32)
+main_control_points = PackedVector3Array(23.1713, 0, -92.8363, -12, -10, 48.5, -64.4001, 0, 51.0868, -92.4355, 0, -2.44978, -53.5, 10, -81, -2.5, 30, -14.5, 48.213, 15, -20.7713, 104, 30, 15, 181, 15, 140, 20.1938, 0, 138.719, 97.4328, 0, 61.8253, 199, -10, 62, 200, 15, -18, 99.4969, 30, -44.0115, 161, 30, -171, 243.741, 15, -63.1976, 98.1543, 0, -108.352)
+main_widths = PackedFloat32Array(32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32)
 jump_after_control_indices = PackedInt32Array()
 boost_after_control_indices = PackedInt32Array()
-surface_pads = Array[ExtResource("3_7kn1t")]([])
+surface_pads = Array[ExtResource("3_7kn1t")]([SubResource("Resource_7kn1t"), SubResource("Resource_pykms")])
 branches = Array[ExtResource("1_sjyjm")]([])

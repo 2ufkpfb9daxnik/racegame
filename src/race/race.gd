@@ -196,7 +196,12 @@ func _spawn_player() -> void:
 	var spawn := _start_line_pos - _start_line_forward * 5.0
 	spawn.y = _start_line_pos.y + 0.65
 	_player.position = spawn
-	_player.rotation.y = atan2(_start_line_forward.x, _start_line_forward.z)
+	# 移動方向は -basis.z。atan2(x, z) のままだと矢印と 180 度逆を向く。
+	var travel := _start_line_forward
+	travel.y = 0.0
+	if travel.length_squared() < 0.0001:
+		travel = Vector3(0, 0, -1)
+	_player.rotation.y = atan2(-travel.x, -travel.z)
 	add_child(_player)
 	await _player.setup(GameState.selected_character_id, GameState.selected_machine_id)
 	if _player.has_method("configure_respawn_bounds"):
@@ -229,18 +234,36 @@ func _update_lap_hud() -> void:
 
 
 func _run_countdown() -> void:
-	var steps := ["3", "2", "1", "GO!"]
-	var hold := [1.0, 1.0, 1.0, 0.65]
+	var center_cursor := GameState.race_quit_scene == "res://ui/course_editor.tscn"
+	if center_cursor:
+		await _center_steer_cursor()
+	var steps: Array[String] = ["3", "2", "1", "GO!"]
+	var hold: Array[float] = [1.0, 1.0, 1.0, 0.65]
 	for i in range(steps.size()):
+		var is_go: bool = steps[i] == "GO!"
+		if is_go and center_cursor:
+			await _center_steer_cursor()
 		_countdown_label.text = steps[i]
 		_countdown_label.visible = true
 		var font_size := 108 if steps[i] != "GO!" else 92
 		_countdown_label.add_theme_font_size_override("font_size", font_size)
 		_countdown_label.modulate = Color(1.0, 1.0, 1.0, 1.0)
+		if is_go and _player:
+			_player.set_can_drive(true)
 		await get_tree().create_timer(hold[i]).timeout
 	_countdown_label.visible = false
-	if _player:
-		_player.set_can_drive(true)
+
+
+func _center_steer_cursor() -> void:
+	var viewport := get_viewport()
+	if viewport == null:
+		return
+	viewport.warp_mouse(SteerTuning.viewport_center(viewport))
+	await get_tree().process_frame
+	viewport = get_viewport()
+	if viewport == null:
+		return
+	viewport.warp_mouse(SteerTuning.viewport_center(viewport))
 
 
 func _build_hud() -> void:
@@ -269,7 +292,7 @@ func _build_hud() -> void:
 	vbox.add_child(_hud_lap)
 
 	var help := Label.new()
-	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJ:チャージ / 青線:ショートカット"
+	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJとハンドルが同時ならチャージ / 青線:ショートカット"
 	help.add_theme_font_size_override("font_size", 18)
 	vbox.add_child(help)
 

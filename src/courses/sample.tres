@@ -15,24 +15,32 @@ script = ExtResource("3_dlseo")
 kind = 1
 center = Vector2(56.4809, -24.0263)
 half_extents = Vector2(4.06853, 1.29308)
+angle = 0.0
+deck_y = inf
 
 [sub_resource type="Resource" id="Resource_nas8s"]
 script = ExtResource("3_dlseo")
 kind = 1
 center = Vector2(73.5687, -9.56732)
 half_extents = Vector2(2.00296, 12.2254)
+angle = 0.0
+deck_y = inf
 
 [sub_resource type="Resource" id="Resource_776ac"]
 script = ExtResource("3_dlseo")
 kind = 0
 center = Vector2(78.3258, 38.5116)
 half_extents = Vector2(1.7526, 8.34621)
+angle = 0.0
+deck_y = inf
 
 [sub_resource type="Resource" id="Resource_01mow"]
 script = ExtResource("3_dlseo")
 kind = 0
 center = Vector2(68.4361, 65.7837)
 half_extents = Vector2(1.00148, 6.93559)
+angle = 0.0
+deck_y = inf
 
 [resource]
 script = ExtResource("1")

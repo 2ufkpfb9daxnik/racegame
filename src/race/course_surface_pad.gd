@@ -8,6 +8,8 @@ extends Resource
 @export var half_extents: Vector2 = Vector2(4, 4)
 ## 進行方向の角度。0 は +Z。
 @export var angle: float = 0.0
+## この床を載せる路面の高さ。INF は未指定で、重なった道のうち一番上に付く。
+@export var deck_y: float = INF
 
 
 func forward() -> Vector2:
