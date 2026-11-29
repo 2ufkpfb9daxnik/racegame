@@ -229,10 +229,7 @@ static func _add_surface_pad_areas(
 
 
 static func _pad_covers(center: Vector2, angle: float, half: Vector2, world: Vector2) -> bool:
-	var fwd := Vector2(sin(angle), cos(angle))
-	var side := Vector2(fwd.y, -fwd.x)
-	var delta := world - center
-	return absf(delta.dot(side)) <= half.x and absf(delta.dot(fwd)) <= half.y
+	return CourseMarker.covers_xz(center, angle, half, world)
 
 
 static func _free_named(parent: Node, node_name: String) -> void:

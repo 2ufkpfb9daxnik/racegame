@@ -436,55 +436,79 @@ func _build_hud() -> void:
 
 	_hud_status = Label.new()
 	_hud_status.add_theme_font_size_override("font_size", 22)
+	_hud_status.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vbox.add_child(_hud_status)
 
 	_hud_lap = Label.new()
 	_hud_lap.add_theme_font_size_override("font_size", 22)
+	_hud_lap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vbox.add_child(_hud_lap)
 
 	_hud_passed = Label.new()
 	_hud_passed.add_theme_font_size_override("font_size", 22)
 	_hud_passed.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hud_passed.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_hud_passed.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vbox.add_child(_hud_passed)
 
 	_hud_place = Label.new()
 	_hud_place.add_theme_font_size_override("font_size", 22)
+	_hud_place.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vbox.add_child(_hud_place)
 
 	_hud_order = Label.new()
 	_hud_order.add_theme_font_size_override("font_size", 18)
+	_hud_order.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vbox.add_child(_hud_order)
 
 	var debug_hit := CheckBox.new()
 	debug_hit.text = "当たり判定を表示"
 	debug_hit.button_pressed = GameState.debug_show_collision
+	debug_hit.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	debug_hit.toggled.connect(_on_collision_debug_toggled)
 	vbox.add_child(debug_hit)
 
+	var corner := HBoxContainer.new()
+	corner.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	corner.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	corner.offset_left = -280.0
+	corner.offset_top = 8.0
+	corner.offset_right = -12.0
+	corner.offset_bottom = 36.0
+	corner.alignment = BoxContainer.ALIGNMENT_END
+	corner.add_theme_constant_override("separation", 8)
+	corner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(corner)
+
 	var quit_btn := Button.new()
-	quit_btn.custom_minimum_size = Vector2(160, 38)
+	quit_btn.add_theme_font_size_override("font_size", 14)
+	quit_btn.custom_minimum_size = Vector2(132, 28)
+	quit_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
 	if GameState.race_quit_scene != "":
 		quit_btn.text = "エディタへ戻る"
 	else:
 		quit_btn.text = "レースをやめる"
 	quit_btn.pressed.connect(_on_quit_race_pressed)
-	vbox.add_child(quit_btn)
+	corner.add_child(quit_btn)
 
 	if GameState.race_quit_scene != "":
 		var title_btn := Button.new()
 		title_btn.text = "タイトルへ"
-		title_btn.custom_minimum_size = Vector2(160, 38)
+		title_btn.add_theme_font_size_override("font_size", 14)
+		title_btn.custom_minimum_size = Vector2(96, 28)
+		title_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
 		title_btn.pressed.connect(_on_quit_to_title_pressed)
-		vbox.add_child(title_btn)
+		corner.add_child(title_btn)
+
+	var minimap_top := 44.0
 
 	var minimap_panel := PanelContainer.new()
 	minimap_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	minimap_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	minimap_panel.offset_left = -226
-	minimap_panel.offset_top = 12
+	minimap_panel.offset_top = minimap_top
 	minimap_panel.offset_right = -12
-	minimap_panel.offset_bottom = 226
+	minimap_panel.offset_bottom = minimap_top + 214.0
 	layer.add_child(minimap_panel)
 
 	var minimap_margin := MarginContainer.new()
@@ -654,8 +678,10 @@ func _setup_checkpoints(course: CourseData) -> void:
 
 func _add_checkpoint_visuals() -> void:
 	for gate in _checkpoints:
-		var fwd := Vector3(sin(gate.angle), 0.0, cos(gate.angle))
-		var side := Vector3(fwd.z, 0.0, -fwd.x)
+		var fwd_xz := gate.forward()
+		var side_xz := gate.right()
+		var fwd := Vector3(fwd_xz.x, 0.0, fwd_xz.y)
+		var side := Vector3(side_xz.x, 0.0, side_xz.y)
 		var body := MeshInstance3D.new()
 		var box := BoxMesh.new()
 		var gate_height := 20.0

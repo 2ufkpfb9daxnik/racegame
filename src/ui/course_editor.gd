@@ -1272,13 +1272,7 @@ func _clone_checkpoints(src: Array[CourseCheckpoint]) -> Array[CourseCheckpoint]
 	for gate in src:
 		if gate == null:
 			continue
-		var copy := CourseCheckpoint.new()
-		copy.order = gate.order
-		copy.center = gate.center
-		copy.half_width = gate.half_width
-		copy.angle = gate.angle
-		copy.deck_y = gate.deck_y
-		out.append(copy)
+		out.append(gate.duplicate_marker() as CourseCheckpoint)
 	return out
 
 
@@ -1287,13 +1281,7 @@ func _clone_pads(src: Array[CourseSurfacePad]) -> Array[CourseSurfacePad]:
 	for pad in src:
 		if pad == null:
 			continue
-		var copy := CourseSurfacePad.new()
-		copy.kind = pad.kind
-		copy.center = pad.center
-		copy.half_extents = pad.half_extents
-		copy.angle = pad.angle
-		copy.deck_y = pad.deck_y
-		out.append(copy)
+		out.append(pad.duplicate_marker() as CourseSurfacePad)
 	return out
 
 

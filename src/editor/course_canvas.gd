@@ -30,27 +30,27 @@ var boost_after_vertex: PackedInt32Array = PackedInt32Array()
 ## -1 = 頂点編集, 0 = 加速床, 1 = ジャンプ台
 var place_kind: int = -1
 var surface_pads: Array[CourseSurfacePad] = []
-var selected_pad: int = -1
 var checkpoints: Array[CourseCheckpoint] = []
-var selected_checkpoint: int = -1
 var placing_checkpoint: bool = false
 var checkpoint_order: int = 1
+var _pads := CourseMarkerEdit.new()
+var _gates := CourseMarkerEdit.new()
+
+var selected_pad: int:
+	get:
+		return _pads.selected
+	set(value):
+		_pads.selected = value
+
+var selected_checkpoint: int:
+	get:
+		return _gates.selected
+	set(value):
+		_gates.selected = value
 
 var _selected: int = -1
 var _dragging: bool = false
-var _pad_dragging: bool = false
-var _moving_pad: bool = false
-var _rotating_pad: bool = false
-var _pad_move_undo: bool = false
-var _pad_grab := Vector2.ZERO
-var _pad_anchor := Vector2.ZERO
-var _pad_cursor := Vector2.ZERO
-var _cp_dragging: bool = false
-var _moving_checkpoint: bool = false
-var _rotating_checkpoint: bool = false
 var _cp_end_sign: int = 0
-var _cp_move_undo: bool = false
-var _cp_grab := Vector2.ZERO
 var _view_min := Vector2(-60, -70)
 var _view_max := Vector2(60, 30)
 var _pan := Vector2.ZERO
@@ -63,6 +63,8 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	focus_mode = Control.FOCUS_CLICK
 	resized.connect(func() -> void: queue_redraw())
+	_pads.edit_started.connect(func() -> void: surface_pad_move_started.emit())
+	_gates.edit_started.connect(func() -> void: checkpoint_move_started.emit())
 
 
 func set_edit_target(branch_index: int) -> void:
@@ -122,8 +124,7 @@ func _input(event: InputEvent) -> void:
 		var mb := event as InputEventMouseButton
 		if not mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 			_dragging = false
-			_moving_pad = false
-			_rotating_pad = false
+			_pads.clear_motion()
 			_end_checkpoint_gesture()
 		if not mb.pressed and mb.button_index == MOUSE_BUTTON_MIDDLE:
 			_panning = false
@@ -148,11 +149,10 @@ func _gui_input(event: InputEvent) -> void:
 			return
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.pressed:
+				var press_world := _screen_to_world(mb.position)
 				if _pick_checkpoint_handle(mb.position):
-					_rotating_checkpoint = true
-					_moving_checkpoint = false
+					_gates.begin_rotate(selected_checkpoint)
 					_cp_end_sign = 0
-					_cp_move_undo = false
 					queue_redraw()
 					accept_event()
 					return
@@ -160,34 +160,27 @@ func _gui_input(event: InputEvent) -> void:
 				if picked_end.x >= 0:
 					_select_checkpoint(picked_end.x)
 					_cp_end_sign = picked_end.y
-					_rotating_checkpoint = false
-					_moving_checkpoint = false
-					_cp_move_undo = false
+					_gates.moving = false
+					_gates.rotating = false
+					_gates.arm()
 					queue_redraw()
 					accept_event()
 					return
 				if placing_checkpoint:
-					_cp_dragging = true
-					_pad_anchor = _screen_to_world(mb.position)
-					_pad_cursor = _pad_anchor
+					_gates.begin_drag(press_world)
 					queue_redraw()
 					accept_event()
 					return
 				if _pick_rotate_handle(mb.position):
-					_rotating_pad = true
-					_moving_pad = false
-					_pad_move_undo = false
+					_pads.begin_rotate(selected_pad)
 					queue_redraw()
 					accept_event()
 					return
 				var picked_cp := _pick_checkpoint(mb.position)
 				if picked_cp >= 0:
 					_select_checkpoint(picked_cp)
-					_moving_checkpoint = true
-					_rotating_checkpoint = false
 					_cp_end_sign = 0
-					_cp_move_undo = false
-					_cp_grab = _screen_to_world(mb.position) - checkpoints[picked_cp].center
+					_gates.begin_move(picked_cp, checkpoints[picked_cp], press_world)
 					queue_redraw()
 					accept_event()
 					return
@@ -199,17 +192,12 @@ func _gui_input(event: InputEvent) -> void:
 					surface_pad_selected.emit(picked_pad)
 					_selected = -1
 					point_selected.emit(-1)
-					_moving_pad = true
-					_pad_move_undo = false
-					var grabbed := surface_pads[picked_pad]
-					_pad_grab = _screen_to_world(mb.position) - grabbed.center
+					_pads.begin_move(picked_pad, surface_pads[picked_pad], press_world)
 					queue_redraw()
 					accept_event()
 					return
 				if place_kind >= 0:
-					_pad_dragging = true
-					_pad_anchor = _screen_to_world(mb.position)
-					_pad_cursor = _pad_anchor
+					_pads.begin_drag(press_world)
 					queue_redraw()
 					accept_event()
 					return
@@ -223,23 +211,21 @@ func _gui_input(event: InputEvent) -> void:
 				_dragging = idx >= 0
 				queue_redraw()
 				accept_event()
-			elif _cp_dragging:
-				_cp_dragging = false
+			elif _gates.dragging:
+				_gates.end_drag()
 				_finish_checkpoint_drag()
 				accept_event()
-			elif _moving_checkpoint or _rotating_checkpoint or _cp_end_sign != 0:
+			elif _gates.moving or _gates.rotating or _cp_end_sign != 0:
 				_end_checkpoint_gesture()
 				accept_event()
-			elif _rotating_pad or _moving_pad:
+			elif _pads.rotating or _pads.moving:
 				var moved_pad := selected_pad
-				_rotating_pad = false
-				_moving_pad = false
-				_pad_move_undo = false
+				_pads.clear_motion()
 				if moved_pad >= 0:
 					surface_pad_selected.emit(moved_pad)
 				accept_event()
-			elif _pad_dragging:
-				_pad_dragging = false
+			elif _pads.dragging:
+				_pads.end_drag()
 				_finish_pad_drag()
 				accept_event()
 			elif _dragging and _selected >= 0:
@@ -256,34 +242,30 @@ func _gui_input(event: InputEvent) -> void:
 		queue_redraw()
 		accept_event()
 		return
-	if event is InputEventMouseMotion and _cp_dragging:
-		_pad_cursor = _screen_to_world(event.position)
+	if event is InputEventMouseMotion and _gates.dragging:
+		_gates.drag_to(_screen_to_world(event.position))
 		queue_redraw()
 		accept_event()
 		return
-	if event is InputEventMouseMotion and _rotating_checkpoint and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
+	if event is InputEventMouseMotion and _gates.rotating and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
 		var turning := checkpoints[selected_checkpoint]
 		if turning != null:
-			_mark_checkpoint_edit()
-			var to := _screen_to_world(event.position) - turning.center
-			if to.length_squared() > 0.05:
-				turning.angle = atan2(to.x, to.y)
+			_gates.rotate_marker(turning, _screen_to_world(event.position))
 			queue_redraw()
 			accept_event()
 			return
 	if event is InputEventMouseMotion and _cp_end_sign != 0 and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
 		var resized := checkpoints[selected_checkpoint]
 		if resized != null:
-			_mark_checkpoint_edit()
+			_gates.mark_edit()
 			_drag_checkpoint_end(resized, _cp_end_sign, _screen_to_world(event.position))
 			queue_redraw()
 			accept_event()
 			return
-	if event is InputEventMouseMotion and _moving_checkpoint and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
+	if event is InputEventMouseMotion and _gates.moving and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
 		var gate := checkpoints[selected_checkpoint]
 		if gate != null:
-			_mark_checkpoint_edit()
-			gate.center = _screen_to_world(event.position) - _cp_grab
+			_gates.move_marker(gate, _screen_to_world(event.position))
 			var road := nearest_road(gate.center)
 			if bool(road["ok"]) and not is_inf(float(road["y"])):
 				var decks := decks_at(gate.center)
@@ -298,29 +280,21 @@ func _gui_input(event: InputEvent) -> void:
 			queue_redraw()
 			accept_event()
 			return
-	if event is InputEventMouseMotion and _rotating_pad and selected_pad >= 0 and selected_pad < surface_pads.size():
+	if event is InputEventMouseMotion and _pads.rotating and selected_pad >= 0 and selected_pad < surface_pads.size():
 		var spinning := surface_pads[selected_pad]
 		if spinning != null:
-			if not _pad_move_undo:
-				surface_pad_move_started.emit()
-				_pad_move_undo = true
-			var to := _screen_to_world(event.position) - spinning.center
-			if to.length_squared() > 0.05:
-				spinning.angle = atan2(to.x, to.y)
+			_pads.rotate_marker(spinning, _screen_to_world(event.position))
 			queue_redraw()
 			accept_event()
-	if event is InputEventMouseMotion and _moving_pad and selected_pad >= 0 and selected_pad < surface_pads.size():
+	if event is InputEventMouseMotion and _pads.moving and selected_pad >= 0 and selected_pad < surface_pads.size():
 		var pad := surface_pads[selected_pad]
 		if pad != null:
-			if not _pad_move_undo:
-				surface_pad_move_started.emit()
-				_pad_move_undo = true
-			pad.center = _screen_to_world(event.position) - _pad_grab
+			_pads.move_marker(pad, _screen_to_world(event.position))
 			bind_pad_deck(pad, true)
 			queue_redraw()
 			accept_event()
-	if event is InputEventMouseMotion and _pad_dragging:
-		_pad_cursor = _screen_to_world(event.position)
+	if event is InputEventMouseMotion and _pads.dragging:
+		_pads.drag_to(_screen_to_world(event.position))
 		queue_redraw()
 		accept_event()
 	if event is InputEventMouseMotion and _dragging and _selected >= 0:
@@ -414,11 +388,11 @@ func _pick_point(screen: Vector2) -> int:
 func _finish_pad_drag() -> void:
 	if place_kind < 0:
 		return
-	var half := (_pad_cursor - _pad_anchor).abs() * 0.5
+	var half := (_pads.cursor - _pads.anchor).abs() * 0.5
 	if half.x < 1.0 or half.y < 1.0:
 		queue_redraw()
 		return
-	var center := (_pad_anchor + _pad_cursor) * 0.5
+	var center := (_pads.anchor + _pads.cursor) * 0.5
 	surface_pad_created.emit(place_kind, center, half)
 
 
@@ -480,10 +454,10 @@ func _finish_checkpoint_drag() -> void:
 
 
 func _checkpoint_drag_preview() -> Dictionary:
-	var drag := _pad_cursor - _pad_anchor
+	var drag := _gates.cursor - _gates.anchor
 	if drag.length() < 2.0:
 		return {}
-	var center := (_pad_anchor + _pad_cursor) * 0.5
+	var center := (_gates.anchor + _gates.cursor) * 0.5
 	var road := nearest_road(center)
 	var fwd := Vector2(-drag.y, drag.x)
 	var deck_y := 0.0
@@ -519,20 +493,11 @@ func _select_checkpoint(index: int) -> void:
 	checkpoint_selected.emit(index)
 
 
-func _mark_checkpoint_edit() -> void:
-	if _cp_move_undo:
-		return
-	checkpoint_move_started.emit()
-	_cp_move_undo = true
-
-
 func _end_checkpoint_gesture() -> void:
-	var changed := _moving_checkpoint or _rotating_checkpoint or _cp_end_sign != 0
+	var changed := _gates.moving or _gates.rotating or _cp_end_sign != 0
 	var index := selected_checkpoint
-	_moving_checkpoint = false
-	_rotating_checkpoint = false
+	_gates.clear_motion()
 	_cp_end_sign = 0
-	_cp_move_undo = false
 	if changed and index >= 0:
 		checkpoint_selected.emit(index)
 
@@ -596,7 +561,7 @@ func _draw_checkpoints() -> void:
 		if gate == null:
 			continue
 		_draw_gate_line(gate.center, gate.half_width, gate.angle, gate.order, i == selected_checkpoint)
-	if _cp_dragging and placing_checkpoint:
+	if _gates.dragging and placing_checkpoint:
 		var preview := _checkpoint_drag_preview()
 		if not preview.is_empty():
 			_draw_gate_line(
@@ -609,8 +574,8 @@ func _draw_checkpoints() -> void:
 
 
 func _draw_gate_line(center: Vector2, half: float, angle: float, order: int, selected: bool) -> void:
-	var fwd := Vector2(sin(angle), cos(angle))
-	var side := Vector2(fwd.y, -fwd.x)
+	var fwd := CourseMarker.forward_of(angle)
+	var side := CourseMarker.right_of(angle)
 	var col := Color(0.45, 1.0, 0.62) if selected else Color(0.95, 0.86, 0.25)
 	var a := _world_to_screen(center - side * half)
 	var b := _world_to_screen(center + side * half)
@@ -668,9 +633,9 @@ func _draw_surface_pads() -> void:
 			state["y"],
 			state["crossing"],
 		)
-	if _pad_dragging and place_kind >= 0:
-		var center := (_pad_anchor + _pad_cursor) * 0.5
-		var half := (_pad_cursor - _pad_anchor).abs() * 0.5
+	if _pads.dragging and place_kind >= 0:
+		var center := (_pads.anchor + _pads.cursor) * 0.5
+		var half := (_pads.cursor - _pads.anchor).abs() * 0.5
 		var state := _deck_draw_state(center, INF)
 		_draw_pad_rect(center, half, 0.0, place_kind, true, false, state["y"], state["crossing"])
 
@@ -685,8 +650,8 @@ func _draw_pad_rect(
 	deck_y: float,
 	crossing: bool,
 ) -> void:
-	var fwd := Vector2(sin(angle), cos(angle))
-	var side := Vector2(fwd.y, -fwd.x)
+	var fwd := CourseMarker.forward_of(angle)
+	var side := CourseMarker.right_of(angle)
 	var corner := func(sx: float, sz: float) -> Vector2:
 		return _world_to_screen(center + side * half.x * sx + fwd * half.y * sz)
 	var back_left: Vector2 = corner.call(-1.0, -1.0)

@@ -1,4 +1,4 @@
-[gd_resource type="Resource" script_class="CourseData" load_steps=14 format=3]
+[gd_resource type="Resource" script_class="CourseData" load_steps=17 format=3]
 
 [ext_resource type="Script" path="res://race/course_data.gd" id="1"]
 [ext_resource type="Script" path="res://race/course_branch_data.gd" id="2"]
@@ -6,76 +6,97 @@
 [ext_resource type="Script" path="res://race/course_surface_pad.gd" id="3_dlseo"]
 
 [sub_resource type="Resource" id="Resource_makap"]
-script = ExtResource("2_makap")
-order = 4
-center = Vector2(-56.4901, -37.707)
-half_width = 21.3975
-angle = 2.80338
-deck_y = 0.613854
+script = ExtResource("2")
+control_points = PackedVector3Array(-4.24707, 1, -14.5484, -19.8202, -0.5, -20.2581, -31.595, 0, -41.1937, -17.7311, 0, -95.2457)
+widths = PackedFloat32Array(6, 5, 6, 8)
 
 [sub_resource type="Resource" id="Resource_nas8s"]
 script = ExtResource("2_makap")
-order = 3
-center = Vector2(33.5773, 23.4767)
-half_width = 23.1109
-angle = -2.99652
-deck_y = 3.00109
+order = 4
+half_width = 21.3975
+center = Vector2(-56.4901, -37.707)
+angle = 2.80338
+deck_y = 0.613854
 
 [sub_resource type="Resource" id="Resource_776ac"]
 script = ExtResource("2_makap")
-order = 2
-center = Vector2(149.068, 29.2192)
-half_width = 23.426
-angle = 2.83835
-deck_y = 8.70644
+order = 3
+half_width = 23.1109
+center = Vector2(33.5773, 23.4767)
+angle = -2.99652
+deck_y = 3.00109
 
 [sub_resource type="Resource" id="Resource_01mow"]
 script = ExtResource("2_makap")
-order = 1
-center = Vector2(75.7525, -11.8083)
-half_width = 16.8269
-angle = 0.573371
-deck_y = 0.383613
+order = 2
+half_width = 23.426
+center = Vector2(149.068, 29.2192)
+angle = 2.83835
+deck_y = 8.70644
 
 [sub_resource type="Resource" id="Resource_io5ta"]
-script = ExtResource("3_dlseo")
-kind = 1
-center = Vector2(67.0195, -37.3907)
-half_extents = Vector2(4.06853, 1.29308)
-angle = 0.798072
-deck_y = 0.0
+script = ExtResource("2_makap")
+order = 1
+half_width = 16.8269
+center = Vector2(75.7525, -11.8083)
+angle = 0.573371
+deck_y = 0.383613
 
 [sub_resource type="Resource" id="Resource_eaxw8"]
 script = ExtResource("3_dlseo")
 kind = 1
-center = Vector2(-50.6988, -46.9458)
-half_extents = Vector2(16, 2.5)
-angle = 2.75576
-deck_y = 0.400107
+half_extents = Vector2(4.06853, 1.29308)
+center = Vector2(67.0195, -37.3907)
+angle = 0.798072
+deck_y = 0.0
 
 [sub_resource type="Resource" id="Resource_gwadp"]
 script = ExtResource("3_dlseo")
-kind = 0
-center = Vector2(-57.7979, 21.5973)
-half_extents = Vector2(1.7526, 8.34621)
-angle = -1.39678
-deck_y = 3.38667
+kind = 1
+half_extents = Vector2(16, 2.5)
+center = Vector2(-50.6988, -46.9458)
+angle = 2.75576
+deck_y = 0.400107
 
 [sub_resource type="Resource" id="Resource_qs2dl"]
 script = ExtResource("3_dlseo")
 kind = 0
-center = Vector2(96.7586, 16.7115)
-half_extents = Vector2(1.00148, 6.93559)
-angle = -0.795435
-deck_y = 2.1638
+half_extents = Vector2(1.7526, 8.34621)
+center = Vector2(-57.7979, 21.5973)
+angle = -1.39678
+deck_y = 3.38667
 
 [sub_resource type="Resource" id="Resource_mcpd7"]
 script = ExtResource("3_dlseo")
+kind = 0
+half_extents = Vector2(1.00148, 6.93559)
+center = Vector2(96.7586, 16.7115)
+angle = -0.795435
+deck_y = 2.1638
+
+[sub_resource type="Resource" id="Resource_lgsj8"]
+script = ExtResource("3_dlseo")
 kind = 1
-center = Vector2(59.7708, -15.3635)
 half_extents = Vector2(6, 4.5)
+center = Vector2(59.7708, -15.3635)
 angle = 0.538846
 deck_y = 0.0
+
+[sub_resource type="Resource" id="Resource_yd1gy"]
+script = ExtResource("3_dlseo")
+kind = 0
+half_extents = Vector2(1.7526, 8.34621)
+center = Vector2(78.1769, 38.2765)
+angle = 1.27982
+deck_y = inf
+
+[sub_resource type="Resource" id="Resource_xq8go"]
+script = ExtResource("3_dlseo")
+kind = 0
+half_extents = Vector2(1.00148, 6.93559)
+center = Vector2(69.4787, 65.5486)
+angle = 0.719492
+deck_y = inf
 
 [resource]
 script = ExtResource("1")
@@ -89,6 +110,6 @@ main_control_points = PackedVector3Array(48.3597, 0, -49.568, 72.6922, 0, -16.68
 main_widths = PackedFloat32Array(32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32)
 jump_after_control_indices = PackedInt32Array(14)
 boost_after_control_indices = PackedInt32Array()
-surface_pads = Array[ExtResource("3_dlseo")]([SubResource("Resource_io5ta"), SubResource("Resource_eaxw8"), SubResource("Resource_gwadp"), SubResource("Resource_qs2dl"), SubResource("Resource_mcpd7")])
-checkpoints = Array[ExtResource("2_makap")]([SubResource("Resource_makap"), SubResource("Resource_nas8s"), SubResource("Resource_776ac"), SubResource("Resource_01mow")])
-branches = Array[ExtResource("2")]([])
+surface_pads = Array[ExtResource("3_dlseo")]([SubResource("Resource_eaxw8"), SubResource("Resource_gwadp"), SubResource("Resource_qs2dl"), SubResource("Resource_mcpd7"), SubResource("Resource_lgsj8"), SubResource("Resource_yd1gy"), SubResource("Resource_xq8go")])
+checkpoints = Array[ExtResource("2_makap")]([SubResource("Resource_nas8s"), SubResource("Resource_776ac"), SubResource("Resource_01mow"), SubResource("Resource_io5ta")])
+branches = Array[ExtResource("2")]([SubResource("Resource_makap")])

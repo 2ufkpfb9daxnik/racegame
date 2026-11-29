@@ -506,8 +506,8 @@ func _ride_jump_ramp() -> void:
 		var pad_angle := float(area.get_meta("pad_angle", 0.0))
 		var pad_y := float(area.get_meta("pad_y"))
 		var ramp_h := float(area.get_meta("pad_ramp_h", 1.35))
-		var fwd := Vector2(sin(pad_angle), cos(pad_angle))
-		var side := Vector2(fwd.y, -fwd.x)
+		var fwd := CourseMarker.forward_of(pad_angle)
+		var side := CourseMarker.right_of(pad_angle)
 		var delta := pos - center
 		var along := delta.dot(fwd)
 		if absf(delta.dot(side)) > half.x + 0.6:
@@ -549,8 +549,8 @@ func _is_over_marked_area(areas: Array[Area3D], skip_launch_pads: bool = false) 
 			var half: Vector2 = area.get_meta("pad_half")
 			var pad_angle := float(area.get_meta("pad_angle", 0.0))
 			var pad_y: float = float(area.get_meta("pad_y"))
-			var fwd := Vector2(sin(pad_angle), cos(pad_angle))
-			var side := Vector2(fwd.y, -fwd.x)
+			var fwd := CourseMarker.forward_of(pad_angle)
+			var side := CourseMarker.right_of(pad_angle)
 			var delta := pos - center
 			if absf(delta.dot(side)) > half.x + 0.8:
 				continue
