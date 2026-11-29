@@ -5,6 +5,7 @@ const PAD := 10.0
 const MAP_SIZE := Vector2(200, 200)
 
 var _player: Node3D
+var _others: Array[Node3D] = []
 var _track_points: PackedVector3Array = PackedVector3Array()
 var _branch_paths: Array[PackedVector3Array] = []
 var _start_line_pos := Vector3.ZERO
@@ -40,6 +41,11 @@ func configure_track(
 
 func set_player(player: Node3D) -> void:
 	_player = player
+	queue_redraw()
+
+
+func set_others(others: Array[Node3D]) -> void:
+	_others = others
 	queue_redraw()
 
 
@@ -108,8 +114,18 @@ func _draw() -> void:
 
 	_draw_start_finish_lines()
 
+	for other in _others:
+		if other == null or not is_instance_valid(other):
+			continue
+		var col := Color(0.65, 0.82, 1.0, 0.95)
+		if other.has_meta("minimap_color"):
+			var stored: Variant = other.get_meta("minimap_color")
+			if stored is Color:
+				col = stored as Color
+		_draw_boat_icon(other, col, 8.0)
+
 	if _player != null and is_instance_valid(_player):
-		_draw_player_icon()
+		_draw_boat_icon(_player, Color(1.0, 0.35, 0.28, 0.95), 11.0)
 
 
 func _draw_start_finish_lines() -> void:
@@ -129,19 +145,19 @@ func _draw_start_finish_lines() -> void:
 	draw_line(mid, p1, Color(0.95, 0.82, 0.15, 1.0), 4.0)
 
 
-func _draw_player_icon() -> void:
-	var center := _world_xz_to_local(_player.global_position)
-	var forward := -_player.global_transform.basis.z
+func _draw_boat_icon(boat: Node3D, color: Color, length: float) -> void:
+	var center := _world_xz_to_local(boat.global_position)
+	var forward := -boat.global_transform.basis.z
 	forward.y = 0.0
 	if forward.length_squared() < 0.0001:
 		forward = Vector3.FORWARD
 	forward = forward.normalized()
 	var angle := atan2(forward.x, forward.z)
-
-	var tip := Vector2(0, -11).rotated(angle) + center
-	var left := Vector2(-9, 9).rotated(angle) + center
-	var right := Vector2(9, 9).rotated(angle) + center
+	var tip := Vector2(0, -length).rotated(angle) + center
+	var left := Vector2(-length * 0.72, length * 0.82).rotated(angle) + center
+	var right := Vector2(length * 0.72, length * 0.82).rotated(angle) + center
 	var tri := PackedVector2Array([tip, left, right])
-	draw_colored_polygon(tri, Color(1.0, 0.35, 0.28, 0.95))
-	draw_polyline(tri, Color(1.0, 1.0, 1.0, 0.95), 2.0, true)
-	draw_circle(center, 5.0, Color(1.0, 1.0, 1.0, 0.95))
+	draw_colored_polygon(tri, color)
+	draw_polyline(tri, Color(1.0, 1.0, 1.0, 0.9), 1.5, true)
+	if length >= 10.0:
+		draw_circle(center, 4.0, Color(1.0, 1.0, 1.0, 0.95))

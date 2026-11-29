@@ -24,13 +24,11 @@ const TILE_KIND_NORMAL := 0
 const TILE_KIND_BRANCH := 1
 const TILE_KIND_BOOST := 2
 const TILE_KIND_RAMP := 3
-const TILE_KIND_SHORTCUT := 4
 const COLOR_TRACK := Color(0.72, 0.62, 0.45)
-const COLOR_BRANCH := Color(0.68, 0.58, 0.42)
+const COLOR_BRANCH := Color(0.52, 0.58, 0.72)
 const COLOR_BOOST := Color(1.0, 0.42, 0.05)
 const COLOR_JUMP := Color(0.95, 0.16, 0.2)
 const COLOR_RAMP := Color(0.76, 0.55, 0.35)
-const COLOR_SHORTCUT := Color(0.52, 0.58, 0.72)
 
 
 class TileCell:
@@ -119,7 +117,7 @@ static func build(parent: Node3D, data: CourseData) -> BuildResult:
 			default_w,
 		)
 		result.branch_paths.append(branch_samples.points)
-		var branch_kind := TILE_KIND_SHORTCUT if branch.is_shortcut else TILE_KIND_BRANCH
+		var branch_kind := TILE_KIND_BRANCH
 		_rasterize_path(branch_samples.points, branch_samples.widths, cells, branch_kind, [], default_w)
 		_add_travel_arrows(
 			walls_root,
@@ -728,8 +726,6 @@ static func _color_for_kind(kind: int) -> Color:
 	match kind:
 		TILE_KIND_BOOST:
 			return COLOR_BOOST
-		TILE_KIND_SHORTCUT:
-			return COLOR_SHORTCUT
 		TILE_KIND_BRANCH:
 			return COLOR_BRANCH
 		TILE_KIND_RAMP:

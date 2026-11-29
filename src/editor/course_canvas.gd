@@ -6,6 +6,10 @@ signal point_moved(index: int, position: Vector3)
 signal surface_pad_created(kind: int, center: Vector2, half_extents: Vector2)
 signal surface_pad_selected(index: int)
 signal surface_pad_move_started
+signal checkpoint_created(center: Vector2, half_width: float, angle: float, deck_y: float)
+signal checkpoint_selected(index: int)
+signal checkpoint_move_started
+signal checkpoint_delete_requested
 
 const GRID_STEP := 2.0
 const POINT_RADIUS := 7.0
@@ -27,6 +31,10 @@ var boost_after_vertex: PackedInt32Array = PackedInt32Array()
 var place_kind: int = -1
 var surface_pads: Array[CourseSurfacePad] = []
 var selected_pad: int = -1
+var checkpoints: Array[CourseCheckpoint] = []
+var selected_checkpoint: int = -1
+var placing_checkpoint: bool = false
+var checkpoint_order: int = 1
 
 var _selected: int = -1
 var _dragging: bool = false
@@ -37,11 +45,18 @@ var _pad_move_undo: bool = false
 var _pad_grab := Vector2.ZERO
 var _pad_anchor := Vector2.ZERO
 var _pad_cursor := Vector2.ZERO
+var _cp_dragging: bool = false
+var _moving_checkpoint: bool = false
+var _rotating_checkpoint: bool = false
+var _cp_end_sign: int = 0
+var _cp_move_undo: bool = false
+var _cp_grab := Vector2.ZERO
 var _view_min := Vector2(-60, -70)
 var _view_max := Vector2(60, 30)
 var _pan := Vector2.ZERO
 var _panning: bool = false
 var _zoom := 1.0
+var _focus_tween: Tween
 
 
 func _ready() -> void:
@@ -109,6 +124,7 @@ func _input(event: InputEvent) -> void:
 			_dragging = false
 			_moving_pad = false
 			_rotating_pad = false
+			_end_checkpoint_gesture()
 		if not mb.pressed and mb.button_index == MOUSE_BUTTON_MIDDLE:
 			_panning = false
 
@@ -132,6 +148,31 @@ func _gui_input(event: InputEvent) -> void:
 			return
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.pressed:
+				if _pick_checkpoint_handle(mb.position):
+					_rotating_checkpoint = true
+					_moving_checkpoint = false
+					_cp_end_sign = 0
+					_cp_move_undo = false
+					queue_redraw()
+					accept_event()
+					return
+				var picked_end := _pick_checkpoint_end(mb.position)
+				if picked_end.x >= 0:
+					_select_checkpoint(picked_end.x)
+					_cp_end_sign = picked_end.y
+					_rotating_checkpoint = false
+					_moving_checkpoint = false
+					_cp_move_undo = false
+					queue_redraw()
+					accept_event()
+					return
+				if placing_checkpoint:
+					_cp_dragging = true
+					_pad_anchor = _screen_to_world(mb.position)
+					_pad_cursor = _pad_anchor
+					queue_redraw()
+					accept_event()
+					return
 				if _pick_rotate_handle(mb.position):
 					_rotating_pad = true
 					_moving_pad = false
@@ -139,9 +180,22 @@ func _gui_input(event: InputEvent) -> void:
 					queue_redraw()
 					accept_event()
 					return
+				var picked_cp := _pick_checkpoint(mb.position)
+				if picked_cp >= 0:
+					_select_checkpoint(picked_cp)
+					_moving_checkpoint = true
+					_rotating_checkpoint = false
+					_cp_end_sign = 0
+					_cp_move_undo = false
+					_cp_grab = _screen_to_world(mb.position) - checkpoints[picked_cp].center
+					queue_redraw()
+					accept_event()
+					return
 				var picked_pad := _pick_pad(mb.position)
 				if picked_pad >= 0:
 					selected_pad = picked_pad
+					selected_checkpoint = -1
+					checkpoint_selected.emit(-1)
 					surface_pad_selected.emit(picked_pad)
 					_selected = -1
 					point_selected.emit(-1)
@@ -162,9 +216,19 @@ func _gui_input(event: InputEvent) -> void:
 				var idx := _pick_point(mb.position)
 				_selected = idx
 				selected_pad = -1
+				selected_checkpoint = -1
 				point_selected.emit(_selected)
+				checkpoint_selected.emit(-1)
+				surface_pad_selected.emit(-1)
 				_dragging = idx >= 0
 				queue_redraw()
+				accept_event()
+			elif _cp_dragging:
+				_cp_dragging = false
+				_finish_checkpoint_drag()
+				accept_event()
+			elif _moving_checkpoint or _rotating_checkpoint or _cp_end_sign != 0:
+				_end_checkpoint_gesture()
 				accept_event()
 			elif _rotating_pad or _moving_pad:
 				var moved_pad := selected_pad
@@ -181,11 +245,59 @@ func _gui_input(event: InputEvent) -> void:
 			elif _dragging and _selected >= 0:
 				_dragging = false
 				accept_event()
+	if event is InputEventKey:
+		var key := event as InputEventKey
+		if key.pressed and not key.echo and key.keycode == KEY_DELETE and selected_checkpoint >= 0:
+			checkpoint_delete_requested.emit()
+			accept_event()
+			return
 	if event is InputEventMouseMotion and _panning:
 		_pan += event.relative
 		queue_redraw()
 		accept_event()
 		return
+	if event is InputEventMouseMotion and _cp_dragging:
+		_pad_cursor = _screen_to_world(event.position)
+		queue_redraw()
+		accept_event()
+		return
+	if event is InputEventMouseMotion and _rotating_checkpoint and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
+		var turning := checkpoints[selected_checkpoint]
+		if turning != null:
+			_mark_checkpoint_edit()
+			var to := _screen_to_world(event.position) - turning.center
+			if to.length_squared() > 0.05:
+				turning.angle = atan2(to.x, to.y)
+			queue_redraw()
+			accept_event()
+			return
+	if event is InputEventMouseMotion and _cp_end_sign != 0 and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
+		var resized := checkpoints[selected_checkpoint]
+		if resized != null:
+			_mark_checkpoint_edit()
+			_drag_checkpoint_end(resized, _cp_end_sign, _screen_to_world(event.position))
+			queue_redraw()
+			accept_event()
+			return
+	if event is InputEventMouseMotion and _moving_checkpoint and selected_checkpoint >= 0 and selected_checkpoint < checkpoints.size():
+		var gate := checkpoints[selected_checkpoint]
+		if gate != null:
+			_mark_checkpoint_edit()
+			gate.center = _screen_to_world(event.position) - _cp_grab
+			var road := nearest_road(gate.center)
+			if bool(road["ok"]) and not is_inf(float(road["y"])):
+				var decks := decks_at(gate.center)
+				var kept := false
+				for y in decks:
+					if absf(float(y) - gate.deck_y) <= CourseBuilder.DECK_GAP:
+						gate.deck_y = float(y)
+						kept = true
+						break
+				if not kept and not decks.is_empty():
+					gate.deck_y = float(decks[0])
+			queue_redraw()
+			accept_event()
+			return
 	if event is InputEventMouseMotion and _rotating_pad and selected_pad >= 0 and selected_pad < surface_pads.size():
 		var spinning := surface_pads[selected_pad]
 		if spinning != null:
@@ -236,6 +348,46 @@ func _world_to_screen(world_xz: Vector2) -> Vector2:
 	return (base - center) * _zoom + center + _pan
 
 
+func select_and_focus(index: int) -> void:
+	var pts := active_points()
+	if index < 0 or index >= pts.size():
+		return
+	_selected = index
+	selected_pad = -1
+	_dragging = false
+	point_selected.emit(index)
+	var p := pts[index]
+	focus_world_xz(Vector2(p.x, p.z))
+	queue_redraw()
+
+
+func focus_world_xz(world_xz: Vector2) -> void:
+	if size.x < 8.0 or size.y < 8.0:
+		call_deferred("focus_world_xz", world_xz)
+		return
+	var target := _pan_to_center(world_xz)
+	if _focus_tween != null and _focus_tween.is_valid():
+		_focus_tween.kill()
+	_focus_tween = create_tween()
+	_focus_tween.tween_method(_apply_pan, _pan, target, 0.28).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+
+
+func _apply_pan(value: Vector2) -> void:
+	_pan = value
+	queue_redraw()
+
+
+func _pan_to_center(world_xz: Vector2) -> Vector2:
+	var span := _view_max - _view_min
+	if span.x <= 0.001 or span.y <= 0.001:
+		return _pan
+	var norm := (world_xz - _view_min) / span
+	var inner := size - Vector2(24, 24)
+	var base := Vector2(12, 12) + Vector2(norm.x, norm.y) * inner
+	var center := size * 0.5
+	return (center - base) * _zoom
+
+
 func _screen_to_world(screen: Vector2) -> Vector2:
 	var center := size * 0.5
 	var base := (screen - center - _pan) / _zoom + center
@@ -268,6 +420,211 @@ func _finish_pad_drag() -> void:
 		return
 	var center := (_pad_anchor + _pad_cursor) * 0.5
 	surface_pad_created.emit(place_kind, center, half)
+
+
+func nearest_road(world: Vector2) -> Dictionary:
+	var best := {"dist": INF, "ok": false, "fx": 0.0, "fz": 1.0, "y": 0.0}
+	_scan_nearest_road(main_points, main_widths, closed_loop, world, best)
+	for bi in branch_points.size():
+		var widths: PackedFloat32Array = (
+			branch_widths[bi] if bi < branch_widths.size() else PackedFloat32Array()
+		)
+		_scan_nearest_road(branch_points[bi], widths, false, world, best)
+	return best
+
+
+func _scan_nearest_road(
+	points: PackedVector3Array,
+	widths: PackedFloat32Array,
+	closed: bool,
+	world: Vector2,
+	best: Dictionary,
+) -> void:
+	var count := points.size()
+	if count < 2:
+		return
+	var seg_count := count if closed else count - 1
+	for i in seg_count:
+		var a := points[i]
+		var b := points[(i + 1) % count]
+		var a2 := Vector2(a.x, a.z)
+		var b2 := Vector2(b.x, b.z)
+		var ab := b2 - a2
+		var len2 := ab.length_squared()
+		if len2 <= 0.0001:
+			continue
+		var t := clampf((world - a2).dot(ab) / len2, 0.0, 1.0)
+		var dist := a2.lerp(b2, t).distance_to(world)
+		var half := lerpf(_width_at(i, widths), _width_at((i + 1) % count, widths), t) * 0.5
+		if dist > half + 1.5 or dist >= float(best["dist"]):
+			continue
+		best["dist"] = dist
+		best["ok"] = true
+		var dir := ab.normalized()
+		best["fx"] = dir.x
+		best["fz"] = dir.y
+		best["y"] = lerpf(a.y, b.y, t)
+
+
+func _finish_checkpoint_drag() -> void:
+	var preview := _checkpoint_drag_preview()
+	if preview.is_empty():
+		queue_redraw()
+		return
+	checkpoint_created.emit(
+		Vector2(float(preview["cx"]), float(preview["cz"])),
+		float(preview["half"]),
+		float(preview["angle"]),
+		float(preview["deck_y"]),
+	)
+
+
+func _checkpoint_drag_preview() -> Dictionary:
+	var drag := _pad_cursor - _pad_anchor
+	if drag.length() < 2.0:
+		return {}
+	var center := (_pad_anchor + _pad_cursor) * 0.5
+	var road := nearest_road(center)
+	var fwd := Vector2(-drag.y, drag.x)
+	var deck_y := 0.0
+	if bool(road["ok"]):
+		fwd = Vector2(float(road["fx"]), float(road["fz"]))
+		deck_y = float(road["y"])
+	if fwd.length_squared() < 0.0001:
+		fwd = Vector2(0, 1)
+	fwd = fwd.normalized()
+	var side := Vector2(fwd.y, -fwd.x)
+	var half := absf(drag.dot(side)) * 0.5
+	if half < 1.0:
+		half = maxf(drag.length() * 0.5, 2.0)
+	if not bool(road["ok"]):
+		var decks := decks_at(center)
+		if not decks.is_empty():
+			deck_y = decks[0]
+	return {
+		"cx": center.x,
+		"cz": center.y,
+		"half": half,
+		"angle": atan2(fwd.x, fwd.y),
+		"deck_y": deck_y,
+	}
+
+
+func _select_checkpoint(index: int) -> void:
+	selected_checkpoint = index
+	selected_pad = -1
+	_selected = -1
+	point_selected.emit(-1)
+	surface_pad_selected.emit(-1)
+	checkpoint_selected.emit(index)
+
+
+func _mark_checkpoint_edit() -> void:
+	if _cp_move_undo:
+		return
+	checkpoint_move_started.emit()
+	_cp_move_undo = true
+
+
+func _end_checkpoint_gesture() -> void:
+	var changed := _moving_checkpoint or _rotating_checkpoint or _cp_end_sign != 0
+	var index := selected_checkpoint
+	_moving_checkpoint = false
+	_rotating_checkpoint = false
+	_cp_end_sign = 0
+	_cp_move_undo = false
+	if changed and index >= 0:
+		checkpoint_selected.emit(index)
+
+
+func _checkpoint_handle_world(gate: CourseCheckpoint) -> Vector2:
+	return gate.center + gate.forward() * 6.0
+
+
+func _pick_checkpoint_handle(screen: Vector2) -> bool:
+	if selected_checkpoint < 0 or selected_checkpoint >= checkpoints.size():
+		return false
+	var gate := checkpoints[selected_checkpoint]
+	if gate == null:
+		return false
+	var handle := _world_to_screen(_checkpoint_handle_world(gate))
+	return handle.distance_squared_to(screen) <= 14.0 * 14.0
+
+
+func _pick_checkpoint_end(screen: Vector2) -> Vector2i:
+	for i in range(checkpoints.size() - 1, -1, -1):
+		var gate := checkpoints[i]
+		if gate == null:
+			continue
+		var signs: Array[int] = [1, -1]
+		for sign in signs:
+			var end := _world_to_screen(gate.center + gate.side() * gate.half_width * float(sign))
+			if end.distance_squared_to(screen) <= 14.0 * 14.0:
+				return Vector2i(i, sign)
+	return Vector2i(-1, 0)
+
+
+func _drag_checkpoint_end(gate: CourseCheckpoint, sign: int, world: Vector2) -> void:
+	var pivot := gate.center - gate.side() * gate.half_width * float(sign)
+	var delta := world - pivot
+	if delta.length() < 1.0:
+		return
+	var new_side := delta.normalized() * float(sign)
+	var old_fwd := gate.forward()
+	var fwd_a := Vector2(-new_side.y, new_side.x)
+	var fwd := fwd_a if fwd_a.dot(old_fwd) >= (-fwd_a).dot(old_fwd) else -fwd_a
+	gate.angle = atan2(fwd.x, fwd.y)
+	gate.half_width = maxf(delta.length() * 0.5, 1.0)
+	gate.center = (pivot + world) * 0.5
+
+
+func _pick_checkpoint(screen: Vector2) -> int:
+	var world := _screen_to_world(screen)
+	for i in range(checkpoints.size() - 1, -1, -1):
+		var gate := checkpoints[i]
+		if gate == null:
+			continue
+		var delta := world - gate.center
+		if absf(delta.dot(gate.side())) <= gate.half_width + 2.0 and absf(delta.dot(gate.forward())) <= 2.4:
+			return i
+	return -1
+
+
+func _draw_checkpoints() -> void:
+	for i in checkpoints.size():
+		var gate := checkpoints[i]
+		if gate == null:
+			continue
+		_draw_gate_line(gate.center, gate.half_width, gate.angle, gate.order, i == selected_checkpoint)
+	if _cp_dragging and placing_checkpoint:
+		var preview := _checkpoint_drag_preview()
+		if not preview.is_empty():
+			_draw_gate_line(
+				Vector2(float(preview["cx"]), float(preview["cz"])),
+				float(preview["half"]),
+				float(preview["angle"]),
+				checkpoint_order,
+				true,
+			)
+
+
+func _draw_gate_line(center: Vector2, half: float, angle: float, order: int, selected: bool) -> void:
+	var fwd := Vector2(sin(angle), cos(angle))
+	var side := Vector2(fwd.y, -fwd.x)
+	var col := Color(0.45, 1.0, 0.62) if selected else Color(0.95, 0.86, 0.25)
+	var a := _world_to_screen(center - side * half)
+	var b := _world_to_screen(center + side * half)
+	draw_line(a, b, col, 4.0 if selected else 3.0)
+	var mid := _world_to_screen(center)
+	var tip := _world_to_screen(center + fwd * 6.0)
+	draw_line(mid, tip, col, 2.0)
+	draw_string(ThemeDB.fallback_font, mid + Vector2(8, -6), str(order), HORIZONTAL_ALIGNMENT_LEFT, -1, 18, col)
+	if not selected:
+		return
+	draw_circle(_world_to_screen(center - side * half), 6.0, Color(0.55, 0.9, 1.0, 1.0))
+	draw_circle(_world_to_screen(center + side * half), 6.0, Color(0.55, 0.9, 1.0, 1.0))
+	var handle := _world_to_screen(center + fwd * 6.0)
+	draw_circle(handle, 7.0, Color(0.55, 0.9, 1.0, 1.0))
 
 
 func _pick_pad(screen: Vector2) -> int:
@@ -489,6 +846,7 @@ func _draw() -> void:
 	_draw_start_finish()
 	_draw_main_gimmicks()
 	_draw_surface_pads()
+	_draw_checkpoints()
 	for bi in branch_points.size():
 		var col := Color(0.35, 0.55, 0.92) if bi % 2 == 0 else Color(0.55, 0.4, 0.9)
 		_draw_polyline(branch_points[bi], false, col)

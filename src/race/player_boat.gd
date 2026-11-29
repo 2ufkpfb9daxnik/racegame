@@ -19,14 +19,17 @@ const BRAKE_DECEL := 22.0
 const BRAKE_CHARGE_MAX := 1.0
 ## ボタンと操舵角が同時にあるとき、操舵角いっぱいなら毎秒この割合で溜まる。
 const BRAKE_CHARGE_FILL := 0.9
+## 1 より大きいほど、浅い操舵ではほとんど溜まらない。いっぱいまで切ったときだけ満タンに近づく。
+const CHARGE_TILT_CURVE := 1.65
+## この割合より少ないチャージの解放は巡航のままで、直進より速くならない。
+const CHARGE_USEFUL_RATIO := 0.4
 ## ブレーキしてもこれ以下には落ちない
 const BRAKE_MIN_KMH := 20.0
 const BRAKE_MIN_SPEED := BRAKE_MIN_KMH / SPEED_TO_KMH
-## 解放速度。少し溜めただけでも巡航と加速床を超え、100% で 300 km/h。
-## 1 未満の乗数で、ゲージ前半の目標速度を持ち上げる。
-const CHARGE_RELEASE_KMH_LOW := 210.0
+## 十分曲がったあとの解放。閾値を超えた瞬間に巡航より速くなり、100% で 300 km/h。
+const CHARGE_RELEASE_KMH_TURN := 180.0
 const CHARGE_RELEASE_KMH_FULL := 300.0
-const CHARGE_RELEASE_CURVE := 0.55
+const CHARGE_RELEASE_CURVE := 0.7
 ## 巡航を超える解放だけ、この時間だけ速度を維持する。その後は BRAKE_DECEL と同じ割合で巡航まで落とす。
 const CHARGE_BURST_HOLD := 1.0
 const MAX_WHEEL_ANGLE := deg_to_rad(32.0)
@@ -69,6 +72,12 @@ const RESPAWN_HISTORY_BACK := 5
 
 var finished: bool = false
 var can_drive: bool = false
+var use_driver_input: bool = false
+var cruise_scale: float = 1.0
+var driver_steer: float = 0.0
+var driver_brake: bool = false
+var owns_camera: bool = true
+var cpu_driver: RefCounted = null
 var _visual_root: Node3D
 var _rider: Node3D
 var _camera: Camera3D
@@ -91,11 +100,15 @@ var _jump_pad_lock: float = 0.0
 var _hull_bottom: float = 0.0
 var _brake_charge: float = 0.0
 var _was_braking: bool = false
+var _countdown_charge: bool = false
+var _start_dash_speed: float = 0.0
+var _start_dash_ratio: float = 0.0
 var _charge_burst_time: float = 0.0
 var _charge_burst_speed: float = 0.0
 
 
-func setup(character_id: String, machine_id: String) -> void:
+func setup(character_id: String, machine_id: String, with_camera: bool = true) -> void:
+	owns_camera = with_camera
 	_visual_root = Node3D.new()
 	_visual_root.name = "Visual"
 	add_child(_visual_root)
@@ -148,6 +161,8 @@ func setup(character_id: String, machine_id: String) -> void:
 	safe_margin = 0.14
 	up_direction = Vector3.UP
 
+	if not owns_camera:
+		return
 	_camera = Camera3D.new()
 	_camera.current = true
 	add_child(_camera)
@@ -191,27 +206,99 @@ func configure_respawn_bounds(min_y: float, spawn_pos: Vector3, yaw: float) -> v
 	_last_record_pos = spawn_pos
 
 
+func configure_as_cpu(scale: float) -> void:
+	use_driver_input = true
+	owns_camera = false
+	cruise_scale = clampf(scale, 0.5, 1.0)
+	if _camera != null:
+		_camera.current = false
+		_camera.queue_free()
+		_camera = null
+
+
+func set_driver_input(steer: float, brake: bool) -> void:
+	driver_steer = clampf(steer, -1.0, 1.0)
+	driver_brake = brake
+
+
+func arm_start_dash(ratio: float) -> void:
+	var clamped := clampf(ratio, 0.0, 1.0)
+	if clamped <= 0.01:
+		return
+	_start_dash_ratio = clamped
+	_start_dash_speed = _charge_release_speed(clamped * BRAKE_CHARGE_MAX)
+	_brake_charge = 0.0
+	_was_braking = false
+
+
+func recover_drive() -> void:
+	velocity = Vector3.ZERO
+	_engine_thrust = 0.0
+	_brake_charge = 0.0
+	_was_braking = false
+	_charge_burst_time = 0.0
+	_charge_burst_speed = 0.0
+	_wheel_angle = 0.0
+	_off_track_time = 0.0
+
+
+func add_name_label(text: String, color: Color) -> void:
+	var label := Label3D.new()
+	label.text = text
+	label.font_size = 32
+	label.modulate = color
+	label.outline_size = 8
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.position = Vector3(0.0, 2.55, 0.0)
+	label.no_depth_test = true
+	add_child(label)
+
+
 func set_can_drive(enabled: bool) -> void:
 	can_drive = enabled
 	if not enabled:
 		velocity = Vector3.ZERO
 		_engine_thrust = 0.0
+		return
+	_countdown_charge = false
+	if _start_dash_speed > 0.01:
+		if _start_dash_speed > MAX_SPEED:
+			_charge_burst_speed = _start_dash_speed
+			_charge_burst_time = CHARGE_BURST_HOLD
+			_engine_thrust = _start_dash_speed
+		else:
+			_engine_thrust = maxf(_engine_thrust, _start_dash_speed)
+		_start_dash_speed = 0.0
+		_start_dash_ratio = 0.0
+		_brake_charge = 0.0
+		_was_braking = false
 	elif _brake_charge > 0.01:
 		_was_braking = true
 
 
+func set_countdown_charge(enabled: bool) -> void:
+	_countdown_charge = enabled and not can_drive
+
+
 func brake_charge_ratio() -> float:
+	if _start_dash_speed > 0.01:
+		return _start_dash_ratio
 	return clampf(_brake_charge / BRAKE_CHARGE_MAX, 0.0, 1.0)
 
 
 func brake_release_kmh() -> float:
+	if _start_dash_speed > 0.01:
+		return _start_dash_speed * SPEED_TO_KMH
 	return _charge_release_kmh(_brake_charge)
 
 
 func _charge_release_kmh(charge: float) -> float:
 	var ratio := clampf(charge / BRAKE_CHARGE_MAX, 0.0, 1.0)
-	var shaped := pow(ratio, CHARGE_RELEASE_CURVE)
-	return lerpf(CHARGE_RELEASE_KMH_LOW, CHARGE_RELEASE_KMH_FULL, shaped)
+	if ratio <= CHARGE_USEFUL_RATIO:
+		return CRUISE_KMH
+	var span := 1.0 - CHARGE_USEFUL_RATIO
+	var t := pow((ratio - CHARGE_USEFUL_RATIO) / span, CHARGE_RELEASE_CURVE)
+	return lerpf(CHARGE_RELEASE_KMH_TURN, CHARGE_RELEASE_KMH_FULL, t)
 
 
 func _charge_release_speed(charge: float) -> float:
@@ -232,6 +319,8 @@ func _instantiate_scene(path: String) -> Node3D:
 
 
 func _physics_process(delta: float) -> void:
+	if cpu_driver != null and can_drive and not finished:
+		cpu_driver.call("drive", self, delta)
 	if finished:
 		velocity = velocity.move_toward(Vector3.ZERO, BRAKE_DECEL * delta)
 		_engine_thrust = maxf(_engine_thrust - BRAKE_DECEL * delta, 0.0)
@@ -241,10 +330,21 @@ func _physics_process(delta: float) -> void:
 
 	if not can_drive:
 		velocity = Vector3.ZERO
-		_last_steer = 0.0
-		_wheel_angle = move_toward(_wheel_angle, 0.0, WHEEL_RESPONSE * delta)
-		if _charge_held():
-			_was_braking = true
+		_engine_thrust = 0.0
+		if _countdown_charge:
+			if _charge_held():
+				_start_dash_speed = 0.0
+				_start_dash_ratio = 0.0
+				_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * delta, BRAKE_CHARGE_MAX)
+				_was_braking = true
+			elif _was_braking and _brake_charge > 0.01:
+				_start_dash_ratio = clampf(_brake_charge / BRAKE_CHARGE_MAX, 0.0, 1.0)
+				_start_dash_speed = _charge_release_speed(_brake_charge)
+				_brake_charge = 0.0
+				_was_braking = false
+		else:
+			_last_steer = 0.0
+			_wheel_angle = move_toward(_wheel_angle, 0.0, WHEEL_RESPONSE * delta)
 		_update_visual_steer(0.0, delta)
 		move_and_slide()
 		_update_camera()
@@ -264,6 +364,8 @@ func _physics_process(delta: float) -> void:
 	var boosting := _is_on_boost()
 	var accel := ACCEL * (BOOST_ACCEL_MUL if boosting else 1.0)
 	var speed_cap := BOOST_MAX_SPEED if boosting else MAX_SPEED
+	if use_driver_input and not boosting:
+		speed_cap *= cruise_scale
 	if _respawn_recovery > 0.0:
 		_respawn_recovery = maxf(_respawn_recovery - delta, 0.0)
 		_engine_thrust = 0.0
@@ -273,7 +375,10 @@ func _physics_process(delta: float) -> void:
 	elif braking:
 		_charge_burst_time = 0.0
 		_charge_burst_speed = 0.0
-		_brake_charge = minf(_brake_charge + BRAKE_CHARGE_FILL * _charge_tilt() * delta, BRAKE_CHARGE_MAX)
+		_brake_charge = minf(
+			_brake_charge + BRAKE_CHARGE_FILL * pow(_charge_tilt(), CHARGE_TILT_CURVE) * delta,
+			BRAKE_CHARGE_MAX
+		)
 		_engine_thrust = maxf(_engine_thrust - BRAKE_DECEL * delta, BRAKE_MIN_SPEED)
 		var brake_floor := forward * BRAKE_MIN_SPEED
 		var planar_brake := Vector3(velocity.x, 0.0, velocity.z)
@@ -466,6 +571,8 @@ func _is_over_marked_area(areas: Array[Area3D], skip_launch_pads: bool = false) 
 
 
 func _steer_amount() -> float:
+	if use_driver_input:
+		return driver_steer
 	var left := Input.is_physical_key_pressed(KEY_A)
 	var right := Input.is_physical_key_pressed(KEY_D)
 	if left or right:
@@ -474,6 +581,8 @@ func _steer_amount() -> float:
 
 
 func _charge_held() -> bool:
+	if use_driver_input:
+		return driver_brake
 	return Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or Input.is_physical_key_pressed(KEY_J)
 
 
@@ -538,24 +647,12 @@ func _needs_respawn() -> bool:
 
 
 func _do_respawn() -> void:
-	var respawn_pos: Vector3
-	var respawn_yaw: float
-	if _safe_history.size() >= 2:
-		var back_idx: int = maxi(_safe_history.size() - RESPAWN_HISTORY_BACK, 0)
-		respawn_pos = _safe_history[back_idx]
-		respawn_yaw = _safe_yaw_history[back_idx]
-	else:
-		respawn_pos = _last_safe_pos
-		respawn_yaw = _last_safe_yaw
-
-	var fwd := Vector3(-sin(respawn_yaw), 0.0, -cos(respawn_yaw))
-	respawn_pos -= fwd * RESPAWN_BACK_DISTANCE
-
-	var floor_y: float = _ray_floor_at(respawn_pos)
-	if not is_nan(floor_y):
-		respawn_pos.y = floor_y + 0.65
-	else:
-		respawn_pos.y = _last_safe_pos.y + 0.65
+	var spot := _find_respawn_spot()
+	if spot.is_empty():
+		_respawn_cooldown = RESPAWN_COOLDOWN
+		return
+	var respawn_pos := Vector3(float(spot["x"]), float(spot["y"]), float(spot["z"]))
+	var respawn_yaw := float(spot["yaw"])
 
 	global_position = respawn_pos
 	rotation.y = respawn_yaw
@@ -563,12 +660,68 @@ func _do_respawn() -> void:
 	_engine_thrust = 0.0
 	_brake_charge = 0.0
 	_was_braking = false
+	_countdown_charge = false
+	_start_dash_speed = 0.0
+	_start_dash_ratio = 0.0
 	_charge_burst_time = 0.0
 	_charge_burst_speed = 0.0
 	_wheel_angle = 0.0
 	_respawn_cooldown = RESPAWN_COOLDOWN
 	_respawn_recovery = RESPAWN_RECOVERY_TIME
 	_off_track_time = 0.0
+
+
+func _respawn_index_order() -> Array[int]:
+	var order: Array[int] = []
+	var count := _safe_history.size()
+	if count == 0:
+		return order
+	var start := count - 1
+	if count >= 2:
+		start = maxi(count - RESPAWN_HISTORY_BACK, 0)
+	for i in range(start, -1, -1):
+		order.append(i)
+	return order
+
+
+func _find_respawn_spot() -> Dictionary:
+	for idx in _respawn_index_order():
+		var spot := _respawn_on_floor(_safe_history[idx], _safe_yaw_history[idx])
+		if not spot.is_empty():
+			return spot
+	return _respawn_on_floor(_last_safe_pos, _last_safe_yaw)
+
+
+func _respawn_on_floor(base: Vector3, yaw: float) -> Dictionary:
+	var fwd := Vector3(-sin(yaw), 0.0, -cos(yaw))
+	var side := Vector3(fwd.z, 0.0, -fwd.x)
+	var distances: Array[float] = [RESPAWN_BACK_DISTANCE, 8.0, 4.0, 0.0]
+	for dist in distances:
+		var at := base - fwd * float(dist)
+		at.y = base.y
+		var pos := _place_on_floor(at, side)
+		if not pos.is_empty():
+			return {"x": float(pos["x"]), "y": float(pos["y"]), "z": float(pos["z"]), "yaw": yaw}
+	return {}
+
+
+func _place_on_floor(at: Vector3, side: Vector3) -> Dictionary:
+	var floor_y := _respawn_floor_y(at)
+	if not is_nan(floor_y):
+		return {"x": at.x, "y": floor_y + 0.65, "z": at.z}
+	var laterals: Array[float] = [3.0, -3.0, 6.0, -6.0]
+	for lateral in laterals:
+		var side_at := at + side * float(lateral)
+		side_at.y = at.y
+		floor_y = _respawn_floor_y(side_at)
+		if is_nan(floor_y):
+			continue
+		return {"x": side_at.x, "y": floor_y + 0.65, "z": side_at.z}
+	return {}
+
+
+func _respawn_floor_y(at: Vector3) -> float:
+	return _ray_floor_between(at.x, at.z, at.y + 3.0, at.y - FLOOR_PROBE_DOWN)
 
 
 func _gravity_for_gap(delta: float, forward: Vector3) -> float:
@@ -581,13 +734,15 @@ func _gravity_for_gap(delta: float, forward: Vector3) -> float:
 
 
 func _ray_floor_at(xz: Vector3) -> float:
+	return _ray_floor_between(xz.x, xz.z, xz.y + FLOOR_PROBE_UP, xz.y - FLOOR_PROBE_DOWN)
+
+
+func _ray_floor_between(x: float, z: float, from_y: float, to_y: float) -> float:
 	var world := get_world_3d()
 	if world == null:
 		return NAN
 	var space := world.direct_space_state
-	var from := xz + Vector3(0.0, FLOOR_PROBE_UP, 0.0)
-	var to := xz + Vector3(0.0, -FLOOR_PROBE_DOWN, 0.0)
-	var query := PhysicsRayQueryParameters3D.create(from, to)
+	var query := PhysicsRayQueryParameters3D.create(Vector3(x, from_y, z), Vector3(x, to_y, z))
 	query.collide_with_areas = false
 	query.collide_with_bodies = true
 	query.exclude = [get_rid()]
@@ -679,7 +834,7 @@ func _apply_wall_slide_velocity(_delta: float) -> void:
 
 
 func _update_camera() -> void:
-	if _camera == null:
+	if not owns_camera or _camera == null:
 		return
 	var target := global_position + Vector3(0, 1.4, 0)
 	var desired := global_position + global_transform.basis * Vector3(0.0, 3.0, 5.5)

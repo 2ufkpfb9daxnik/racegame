@@ -1,9 +1,14 @@
 extends Node3D
 
-var _player: CharacterBody3D
+const PlayerBoat = preload("res://race/player_boat.gd")
+
+var _player: PlayerBoat
 var _hud_speed: Label
 var _hud_status: Label
 var _hud_lap: Label
+var _hud_passed: Label
+var _hud_place: Label
+var _hud_order: Label
 var _brake_charge_hud: Control
 var _goal_panel: PanelContainer
 var _countdown_label: Label
@@ -11,10 +16,12 @@ var _goal_label: Label
 var _minimap: RaceMinimap
 var _finished: bool = false
 var _laps_completed: int = 0
-var _lap_ready: bool = false
-var _lap_inside: bool = false
-var _lap_travel: float = 0.0
+var _entries: Array[RaceEntry] = []
+var _course_path := CoursePath.new()
+var _next_place: int = 1
 var _lap_gate: Area3D
+var _checkpoints: Array[CourseCheckpoint] = []
+var _cp_orders: Array[int] = []
 var _lap_target: int = 3
 var _start_line_pos: Vector3 = Vector3.ZERO
 var _start_line_forward: Vector3 = Vector3(0, 0, -1)
@@ -22,17 +29,23 @@ var _track_points: PackedVector3Array = PackedVector3Array()
 var _minimap_branches: Array[PackedVector3Array] = []
 var _start_gate_width: float = 12.0
 var _course_min_y: float = -4.0
+var _course_closed: bool = true
 const LAP_GATE_DEPTH := 12.0
 const LAP_ARM_TRAVEL := 40.0
 const LAP_GATE_BELOW := 6.0
 const LAP_GATE_ABOVE := 12.0
+const CPU_COUNT := 5
+const CPU_CRUISE: Array[float] = [1.0, 1.0, 0.98, 0.97, 0.96]
+const CPU_CHARGE: Array[float] = [1.0, 0.85, 0.7, 0.55, 0.4]
+const CPU_OFFSET: Array[float] = [2.0, -2.0, 3.1, -3.1, 0.6]
+const CPU_DASH: Array[float] = [0.72, 0.55, 0.0, 0.86, 0.48]
 
 
 func _ready() -> void:
 	_build_world()
 	_build_track()
 	_build_hud()
-	await _spawn_player()
+	await _spawn_field()
 	_apply_collision_debug()
 	await _run_countdown()
 
@@ -94,9 +107,8 @@ func _fallback_course() -> Resource:
 	)
 	data.set("main_widths", PackedFloat32Array([14, 13, 11, 9, 10, 8, 7, 8, 9, 12, 14, 13, 12, 13]))
 	data.set("jump_after_control_indices", PackedInt32Array([8]))
-	var shortcut: Resource = load("res://race/course_branch_data.gd").new()
-	shortcut.set("is_shortcut", true)
-	shortcut.set(
+	var branch: Resource = load("res://race/course_branch_data.gd").new()
+	branch.set(
 		"control_points",
 		PackedVector3Array(
 			[
@@ -107,14 +119,15 @@ func _fallback_course() -> Resource:
 			]
 		),
 	)
-	shortcut.set("widths", PackedFloat32Array([6, 5, 6, 8]))
-	data.set("branches", [shortcut])
+	branch.set("widths", PackedFloat32Array([6, 5, 6, 8]))
+	data.set("branches", [branch])
 	return data
 
 
 func _build_track() -> void:
 	var course := _load_course_data()
 	_lap_target = course.lap_count
+	_course_closed = course.closed_loop
 	var built := CourseBuilder.build(self, course)
 	_track_points = built.main_path
 	_start_line_pos = built.start_line_pos
@@ -122,6 +135,8 @@ func _build_track() -> void:
 	if built.main_widths.size() > 0:
 		_start_gate_width = built.main_widths[0]
 	_course_min_y = built.course_min_y
+	_course_path.setup(built.main_path, built.main_widths)
+	_setup_checkpoints(course)
 	_add_start_finish()
 	_minimap_branches = built.branch_paths
 
@@ -133,6 +148,9 @@ func _add_start_finish() -> void:
 		Color(0.85, 0.85, 0.2),
 		"ゴール線",
 	)
+	if not _cp_orders.is_empty():
+		_add_checkpoint_visuals()
+		return
 
 	var fwd := _start_line_forward
 	fwd.y = 0.0
@@ -189,33 +207,123 @@ func _add_marker(pos: Vector3, color: Color, label_text: String) -> void:
 	add_child(label)
 
 
-func _spawn_player() -> void:
-	var script := load("res://race/player_boat.gd")
-	_player = CharacterBody3D.new()
-	_player.set_script(script)
-	var spawn := _start_line_pos - _start_line_forward * 5.0
-	spawn.y = _start_line_pos.y + 0.65
-	_player.position = spawn
-	# 移動方向は -basis.z。atan2(x, z) のままだと矢印と 180 度逆を向く。
-	var travel := _start_line_forward
-	travel.y = 0.0
-	if travel.length_squared() < 0.0001:
-		travel = Vector3(0, 0, -1)
-	_player.rotation.y = atan2(-travel.x, -travel.z)
-	add_child(_player)
-	await _player.setup(GameState.selected_character_id, GameState.selected_machine_id)
-	if _player.has_method("configure_respawn_bounds"):
-		_player.configure_respawn_bounds(_course_min_y, _player.global_position, _player.rotation.y)
-	if _player.has_method("register_boost_zones"):
-		_player.register_boost_zones(get_node_or_null("BoostZones"))
-	if _player.has_method("add_boost_zones"):
-		_player.add_boost_zones(get_node_or_null("SurfaceBoosts"))
-	if _player.has_method("register_jump_pads"):
-		_player.register_jump_pads(get_node_or_null("JumpPads"))
-	_player.set_can_drive(false)
+func _spawn_field() -> void:
+	var travel := _flat_forward()
+	var side := Vector3(travel.z, 0.0, -travel.x)
+	var yaw := atan2(-travel.x, -travel.z)
+	var player_name := str(Catalog.find_character(GameState.selected_character_id).get("name", "プレイヤー"))
+	var player_pos := _grid_position(0, travel, side)
+	_player = await _make_boat(
+		GameState.selected_character_id,
+		GameState.selected_machine_id,
+		player_pos,
+		yaw,
+		true,
+	)
+	_add_entry(_player, player_name, true, 0.0)
+	var cpu_ids := _cpu_character_ids()
+	var others: Array[Node3D] = []
+	for i in cpu_ids.size():
+		var color := _cpu_color(i)
+		var boat := await _make_boat(cpu_ids[i], "boat", _grid_position(i + 1, travel, side), yaw, false)
+		boat.configure_as_cpu(CPU_CRUISE[i % CPU_CRUISE.size()])
+		var driver := CpuDriver.new()
+		driver.setup(_course_path, CPU_OFFSET[i % CPU_OFFSET.size()], CPU_CHARGE[i % CPU_CHARGE.size()])
+		boat.cpu_driver = driver
+		var cpu_name := str(Catalog.find_character(cpu_ids[i]).get("name", "CPU"))
+		boat.add_name_label(cpu_name, color)
+		boat.set_meta("minimap_color", color)
+		var entry := _add_entry(boat, cpu_name, false, CPU_DASH[i % CPU_DASH.size()])
+		entry.start_dash = CPU_DASH[i % CPU_DASH.size()]
+		others.append(boat)
 	_update_status_hud()
 	if _minimap != null:
 		_minimap.set_player(_player)
+		_minimap.set_others(others)
+
+
+func _make_boat(
+	character_id: String,
+	machine_id: String,
+	pos: Vector3,
+	yaw: float,
+	with_camera: bool,
+) -> PlayerBoat:
+	var boat := PlayerBoat.new()
+	boat.position = pos
+	boat.rotation.y = yaw
+	add_child(boat)
+	await boat.setup(character_id, machine_id, with_camera)
+	boat.configure_respawn_bounds(_course_min_y, boat.global_position, boat.rotation.y)
+	boat.register_boost_zones(get_node_or_null("BoostZones"))
+	boat.add_boost_zones(get_node_or_null("SurfaceBoosts"))
+	boat.register_jump_pads(get_node_or_null("JumpPads"))
+	boat.set_can_drive(false)
+	return boat
+
+
+func _add_entry(body: PlayerBoat, racer_name: String, is_player: bool, start_dash: float) -> RaceEntry:
+	var entry := RaceEntry.new()
+	entry.body = body
+	entry.racer_name = racer_name
+	entry.is_player = is_player
+	entry.start_dash = start_dash
+	_entries.append(entry)
+	return entry
+
+
+func _cpu_color(index: int) -> Color:
+	match posmod(index, 5):
+		0:
+			return Color(0.35, 0.78, 1.0)
+		1:
+			return Color(0.45, 0.95, 0.5)
+		2:
+			return Color(0.98, 0.78, 0.28)
+		3:
+			return Color(0.72, 0.48, 0.98)
+		_:
+			return Color(0.98, 0.55, 0.78)
+
+
+func _cpu_character_ids() -> Array[String]:
+	var ids: Array[String] = []
+	var player_id := GameState.selected_character_id
+	for item in Catalog.CHARACTERS:
+		var id := str(item.get("id", ""))
+		if id == "" or id == player_id:
+			continue
+		ids.append(id)
+		if ids.size() >= CPU_COUNT:
+			break
+	return ids
+
+
+func _flat_forward() -> Vector3:
+	var travel := _start_line_forward
+	travel.y = 0.0
+	if travel.length_squared() < 0.0001:
+		return Vector3(0, 0, -1)
+	return travel.normalized()
+
+
+func _grid_position(index: int, travel: Vector3, side: Vector3) -> Vector3:
+	var row := index / 2
+	var col := index % 2
+	var lateral := -2.2 if col == 0 else 2.2
+	var back := 5.0 + float(row) * 4.6
+	var pos := _start_line_pos - travel * back + side * lateral
+	pos.y = _start_line_pos.y + 0.65
+	return pos
+
+
+func _start_field() -> void:
+	for entry in _entries:
+		if entry.finished or entry.body == null:
+			continue
+		if not entry.is_player:
+			entry.body.arm_start_dash(entry.start_dash)
+		entry.body.set_can_drive(true)
 
 
 func _update_status_hud() -> void:
@@ -225,12 +333,51 @@ func _update_status_hud() -> void:
 		Catalog.find_course(GameState.selected_course_id).name,
 	]
 	_update_lap_hud()
+	_update_place_hud()
 
 
 func _update_lap_hud() -> void:
 	if _hud_lap == null:
 		return
 	_hud_lap.text = "周回: %d / %d" % [_laps_completed, _lap_target]
+	_update_passed_hud()
+
+
+func _update_passed_hud() -> void:
+	if _hud_passed == null:
+		return
+	if _cp_orders.is_empty():
+		_hud_passed.text = "通過した判定: なし"
+		return
+	var entry := _player_entry()
+	var count := 0
+	if entry != null:
+		count = clampi(entry.cp_step, 0, _cp_orders.size())
+	if count == 0:
+		_hud_passed.text = "通過した判定:"
+		return
+	var numbers: PackedStringArray = PackedStringArray()
+	for i in count:
+		numbers.append(str(_cp_orders[i]))
+	_hud_passed.text = "通過した判定: %s" % "  ".join(numbers)
+
+
+func _update_place_hud() -> void:
+	if _hud_place == null or _entries.is_empty():
+		return
+	var player_entry := _player_entry()
+	if player_entry == null:
+		return
+	_hud_place.text = "順位: %d / %d" % [_place_of(player_entry), _entries.size()]
+	if _hud_order == null:
+		return
+	var lines: PackedStringArray = PackedStringArray()
+	var ranked := _ranked_entries()
+	for i in ranked.size():
+		var entry := ranked[i]
+		var mark := "  自分" if entry.is_player else ""
+		lines.append("%d  %s%s" % [i + 1, entry.racer_name, mark])
+	_hud_order.text = "\n".join(lines)
 
 
 func _run_countdown() -> void:
@@ -241,15 +388,19 @@ func _run_countdown() -> void:
 	var hold: Array[float] = [1.0, 1.0, 1.0, 0.65]
 	for i in range(steps.size()):
 		var is_go: bool = steps[i] == "GO!"
+		var count_label: String = steps[i]
+		if _player:
+			_player.set_countdown_charge(count_label == "2" or count_label == "1")
 		if is_go and center_cursor:
 			await _center_steer_cursor()
-		_countdown_label.text = steps[i]
+		_countdown_label.text = count_label
 		_countdown_label.visible = true
-		var font_size := 108 if steps[i] != "GO!" else 92
+		var font_size := 108 if count_label != "GO!" else 92
 		_countdown_label.add_theme_font_size_override("font_size", font_size)
 		_countdown_label.modulate = Color(1.0, 1.0, 1.0, 1.0)
 		if is_go and _player:
-			_player.set_can_drive(true)
+			_player.set_countdown_charge(false)
+			_start_field()
 		await get_tree().create_timer(hold[i]).timeout
 	_countdown_label.visible = false
 
@@ -291,8 +442,22 @@ func _build_hud() -> void:
 	_hud_lap.add_theme_font_size_override("font_size", 22)
 	vbox.add_child(_hud_lap)
 
+	_hud_passed = Label.new()
+	_hud_passed.add_theme_font_size_override("font_size", 22)
+	_hud_passed.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_hud_passed.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.add_child(_hud_passed)
+
+	_hud_place = Label.new()
+	_hud_place.add_theme_font_size_override("font_size", 22)
+	vbox.add_child(_hud_place)
+
+	_hud_order = Label.new()
+	_hud_order.add_theme_font_size_override("font_size", 18)
+	vbox.add_child(_hud_order)
+
 	var help := Label.new()
-	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJとハンドルが同時ならチャージ / 青線:ショートカット"
+	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJを押しながら大きく曲げるとチャージ / 2と1でブレーキを離すとスタートダッシュ / CPUが同じコースを走る"
 	help.add_theme_font_size_override("font_size", 18)
 	vbox.add_child(help)
 
@@ -443,6 +608,8 @@ func _process(_delta: float) -> void:
 		_hud_speed.text = "%d km/h" % int(round(_player.display_speed()))
 	else:
 		_hud_speed.text = "%d km/h" % int(round(_player.velocity.length() * 4.2))
+	_update_place_hud()
+	_update_passed_hud()
 	if _brake_charge_hud != null and _player.has_method("brake_charge_ratio"):
 		var ch := float(_player.brake_charge_ratio())
 		var kmh := 0.0
@@ -461,41 +628,236 @@ func _on_quit_race_pressed() -> void:
 		path = "res://ui/title.tscn"
 	GameState.race_quit_scene = ""
 	if _player:
-		_player.set_can_drive(false)
+		_stop_field()
 	get_tree().change_scene_to_file(path)
 
 
 func _on_quit_to_title_pressed() -> void:
 	GameState.race_quit_scene = ""
 	if _player:
-		_player.set_can_drive(false)
+		_stop_field()
 	get_tree().change_scene_to_file("res://ui/title.tscn")
 
 
-func _physics_process(delta: float) -> void:
-	if _player == null or _finished or _lap_gate == null:
+func _setup_checkpoints(course: CourseData) -> void:
+	_checkpoints.clear()
+	_cp_orders.clear()
+	if course == null:
 		return
-	if _player.can_drive:
-		_lap_travel += _player.velocity.length() * delta
-		if _lap_travel >= LAP_ARM_TRAVEL:
-			_lap_ready = true
-	var inside := _lap_gate.overlaps_body(_player)
-	if inside and not _lap_inside and _lap_ready and _player.can_drive:
-		_register_lap()
-	_lap_inside = inside
+	var seen := {}
+	for gate in course.checkpoints:
+		if gate == null or gate.half_width <= 0.2:
+			continue
+		_checkpoints.append(gate)
+		seen[gate.order] = true
+	var orders: Array[int] = []
+	for key in seen.keys():
+		orders.append(int(key))
+	orders.sort()
+	_cp_orders = orders
 
 
-func _register_lap() -> void:
-	_lap_ready = false
-	_lap_travel = 0.0
-	_laps_completed += 1
-	_update_lap_hud()
-	if _laps_completed >= _lap_target:
+func _add_checkpoint_visuals() -> void:
+	for gate in _checkpoints:
+		var fwd := Vector3(sin(gate.angle), 0.0, cos(gate.angle))
+		var side := Vector3(fwd.z, 0.0, -fwd.x)
+		var body := MeshInstance3D.new()
+		var box := BoxMesh.new()
+		var gate_height := 9.6
+		box.size = Vector3(gate.half_width * 2.0, gate_height, 0.35)
+		body.mesh = box
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = Color(0.95, 0.86, 0.2, 0.45)
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		body.material_override = mat
+		body.position = Vector3(gate.center.x, gate.deck_y + gate_height * 0.5, gate.center.y)
+		body.basis = Basis(side, Vector3.UP, fwd)
+		add_child(body)
+		var label := Label3D.new()
+		label.text = str(gate.order)
+		label.font_size = 48
+		label.modulate = Color(1.0, 0.95, 0.7)
+		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		label.position = Vector3(gate.center.x, gate.deck_y + 3.8, gate.center.y)
+		label.outline_size = 10
+		add_child(label)
+
+
+func _stop_field() -> void:
+	for entry in _entries:
+		if entry.body != null:
+			entry.body.set_can_drive(false)
+
+
+func _physics_process(delta: float) -> void:
+	if _entries.is_empty():
+		return
+	for entry in _entries:
+		if entry.finished or entry.body == null:
+			continue
+		entry.path_along = _course_path.follow(entry.path_along, entry.body.global_position)
+		if not _cp_orders.is_empty():
+			_update_checkpoint_lap(entry, delta)
+		elif _lap_gate != null:
+			_update_gate_lap(entry, delta)
+
+
+func _update_gate_lap(entry: RaceEntry, delta: float) -> void:
+	var body := entry.body
+	if body.can_drive:
+		entry.lap_travel += body.velocity.length() * delta
+		if entry.lap_travel >= LAP_ARM_TRAVEL:
+			entry.lap_ready = true
+	var inside := _lap_gate.overlaps_body(body)
+	if inside and not entry.was_inside and entry.lap_ready and body.can_drive:
+		_complete_lap(entry)
+	entry.was_inside = inside
+
+
+func _update_checkpoint_lap(entry: RaceEntry, delta: float) -> void:
+	var body := entry.body
+	var curr := Vector2(body.global_position.x, body.global_position.z)
+	if not body.can_drive:
+		entry.prev = curr
+		entry.have_prev = true
+		return
+	if entry.have_prev:
+		var prev := entry.prev
+		if not (_course_closed and entry.lap_ready):
+			_try_cross_checkpoint(entry, prev, curr, body.global_position.y)
+		if _course_closed and entry.lap_ready and _crossed_goal_line(prev, curr, body.global_position.y):
+			entry.cp_step = 0
+			_complete_lap(entry)
+	entry.prev = curr
+	entry.have_prev = true
+	if not _course_closed and _cp_orders.size() == 1:
+		entry.lap_travel += body.velocity.length() * delta
+		if entry.lap_travel >= LAP_ARM_TRAVEL:
+			entry.lap_ready = true
+
+
+func _try_cross_checkpoint(entry: RaceEntry, prev: Vector2, curr: Vector2, body_y: float) -> void:
+	if _course_closed and entry.lap_ready:
+		return
+	if entry.cp_step < 0 or entry.cp_step >= _cp_orders.size():
+		entry.cp_step = 0
+	var needed := _cp_orders[entry.cp_step]
+	if not _course_closed and _cp_orders.size() == 1 and not entry.lap_ready:
+		return
+	for gate in _checkpoints:
+		if gate == null or gate.order != needed:
+			continue
+		if absf(body_y - gate.deck_y) > CourseBuilder.DECK_GAP:
+			continue
+		var fwd := gate.forward()
+		var prev_f := (prev - gate.center).dot(fwd)
+		var curr_f := (curr - gate.center).dot(fwd)
+		if prev_f >= -0.05 or curr_f <= 0.05:
+			continue
+		var denom := prev_f - curr_f
+		if absf(denom) < 0.0001:
+			continue
+		var hit := prev.lerp(curr, prev_f / denom)
+		if absf((hit - gate.center).dot(gate.side())) > gate.half_width + 1.5:
+			continue
+		entry.cp_step += 1
+		if entry.cp_step >= _cp_orders.size():
+			if _course_closed:
+				entry.lap_ready = true
+			else:
+				entry.cp_step = 0
+				_complete_lap(entry)
+		return
+
+
+func _crossed_goal_line(prev: Vector2, curr: Vector2, body_y: float) -> bool:
+	var travel := _start_line_forward
+	travel.y = 0.0
+	if travel.length_squared() < 0.0001:
+		travel = Vector3(0, 0, -1)
+	travel = travel.normalized()
+	var line_pos := _start_line_pos + travel * 2.5
+	if absf(body_y - line_pos.y) > CourseBuilder.DECK_GAP:
+		return false
+	var fwd := Vector2(travel.x, travel.z)
+	var side := Vector2(fwd.y, -fwd.x)
+	var origin := Vector2(line_pos.x, line_pos.z)
+	var prev_f := (prev - origin).dot(fwd)
+	var curr_f := (curr - origin).dot(fwd)
+	if prev_f >= -0.05 or curr_f <= 0.05:
+		return false
+	var denom := prev_f - curr_f
+	if absf(denom) < 0.0001:
+		return false
+	var hit := prev.lerp(curr, prev_f / denom)
+	var half := maxf(_start_gate_width * 0.5, 3.0)
+	return absf((hit - origin).dot(side)) <= half + 1.5
+
+
+func _complete_lap(entry: RaceEntry) -> void:
+	if entry.finished:
+		return
+	entry.lap_ready = false
+	entry.lap_travel = 0.0
+	entry.laps += 1
+	if entry.is_player:
+		_laps_completed = entry.laps
+		_update_lap_hud()
+	if entry.laps < _lap_target:
+		return
+	entry.finished = true
+	entry.place = _next_place
+	_next_place += 1
+	entry.body.finished = true
+	if entry.is_player:
 		_finished = true
-		_player.finished = true
 		if _goal_label:
-			_goal_label.text = "%d周 ゴール！" % _lap_target
-		_goal_panel.visible = true
+			_goal_label.text = "%d位でゴール！" % entry.place
+		if _goal_panel:
+			_goal_panel.visible = true
+
+
+func _player_entry() -> RaceEntry:
+	for entry in _entries:
+		if entry.is_player:
+			return entry
+	return null
+
+
+func _place_of(entry: RaceEntry) -> int:
+	var better := 0
+	for other in _entries:
+		if other == entry:
+			continue
+		if _is_ahead(other, entry):
+			better += 1
+	return better + 1
+
+
+func _ranked_entries() -> Array[RaceEntry]:
+	var ranked: Array[RaceEntry] = []
+	for entry in _entries:
+		ranked.append(entry)
+	ranked.sort_custom(func(a: RaceEntry, b: RaceEntry) -> bool:
+		return _is_ahead(a, b)
+	)
+	return ranked
+
+
+func _is_ahead(a: RaceEntry, b: RaceEntry) -> bool:
+	if a.finished and b.finished:
+		return a.place < b.place
+	if a.finished != b.finished:
+		return a.finished
+	return _score(a) > _score(b)
+
+
+func _score(entry: RaceEntry) -> float:
+	var along := entry.path_along
+	var gate_span := _course_path.length + 50.0
+	return float(entry.laps) * 1000000.0 + float(entry.cp_step) * gate_span + along
 
 
 func _on_collision_debug_toggled(enabled: bool) -> void:

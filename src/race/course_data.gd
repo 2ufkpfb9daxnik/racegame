@@ -16,4 +16,6 @@ extends Resource
 @export var boost_after_control_indices: PackedInt32Array = PackedInt32Array()
 ## 床の上に自由配置する加速床・ジャンプ台
 @export var surface_pads: Array[CourseSurfacePad] = []
+## 順方向に、番号の小さい順で横切る。同じ番号は複数置ける。ループでは、全部通過したあとのゴール線で周回が増える。
+@export var checkpoints: Array[CourseCheckpoint] = []
 @export var branches: Array[CourseBranchData] = []

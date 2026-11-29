@@ -1,0 +1,86 @@
+[gd_resource type="Resource" script_class="CourseData" load_steps=13 format=3]
+
+[ext_resource type="Script" path="res://race/course_branch_data.gd" id="1_774sd"]
+[ext_resource type="Script" path="res://race/course_checkpoint.gd" id="2_ip8nf"]
+[ext_resource type="Script" path="res://race/course_data.gd" id="2_yd8ii"]
+[ext_resource type="Script" path="res://race/course_surface_pad.gd" id="3_ip8nf"]
+
+[sub_resource type="Resource" id="Resource_yd8ii"]
+script = ExtResource("2_ip8nf")
+order = 1
+center = Vector2(117.96, 10.4752)
+half_width = 23.5877
+angle = 2.346
+deck_y = 5.97939
+
+[sub_resource type="Resource" id="Resource_ip8nf"]
+script = ExtResource("2_ip8nf")
+order = 2
+center = Vector2(57.1969, 30.1128)
+half_width = 27.433
+angle = -0.661803
+deck_y = 30.0
+
+[sub_resource type="Resource" id="Resource_t42wd"]
+script = ExtResource("2_ip8nf")
+order = 3
+center = Vector2(69.8481, 116.182)
+half_width = 27.9803
+angle = 2.22787
+deck_y = 3.24614
+
+[sub_resource type="Resource" id="Resource_0u83v"]
+script = ExtResource("2_ip8nf")
+order = 4
+center = Vector2(-57.1148, 124.966)
+half_width = 23.5687
+angle = -1.40983
+deck_y = 0.0
+
+[sub_resource type="Resource" id="Resource_2jnt2"]
+script = ExtResource("2_ip8nf")
+order = 5
+center = Vector2(-156.721, 108.478)
+half_width = 32.8424
+angle = -2.9024
+deck_y = 32.3149
+
+[sub_resource type="Resource" id="Resource_brjta"]
+script = ExtResource("2_ip8nf")
+order = 6
+center = Vector2(-100.398, 27.7044)
+half_width = 26.4774
+angle = -2.09334
+deck_y = 12.9277
+
+[sub_resource type="Resource" id="Resource_fm8jo"]
+script = ExtResource("2_ip8nf")
+order = 7
+center = Vector2(-108.96, -62.9716)
+half_width = 28.045
+angle = 0.899647
+deck_y = 0.0
+
+[sub_resource type="Resource" id="Resource_qddbe"]
+script = ExtResource("3_ip8nf")
+kind = 1
+center = Vector2(-240.623, 87.7906)
+half_extents = Vector2(10, 23)
+angle = 1.58661
+deck_y = 2.31603
+
+[resource]
+script = ExtResource("2_yd8ii")
+course_id = "test2"
+display_name = "test2"
+lap_count = 2
+closed_loop = true
+samples_per_span = 8
+default_track_width = 32.0
+main_control_points = PackedVector3Array(5.06221, 0, -39.1132, 58.1818, 0, -2.47576, 98.3199, 0, 29.5203, 131, 10, -2.5, 93.5, 30, -59.5, 51.5, 30, 41.5, 2.5, 15, 137, 93.0637, 0, 98.3815, 10, 0, 25, -39.0237, 0, 121.263, -157.5, 0, 140.5, -245.666, 10, 211.838, -52, 40, 200, -183.488, 30, 79.8453, -212.295, 25, -9.96293, -380.411, 5, 92.7407, -120.366, 0, 77.3111, -79.4715, 0, 73.6335, -58.5, 5, 51.5, -137.5, 20, 6, -98.5142, 30, -32.2092, 25.5, 30, -122, -190, 10, -97, -158.5, 0, -70, -71.3694, 0, -56.5161)
+main_widths = PackedFloat32Array(32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32)
+jump_after_control_indices = PackedInt32Array()
+boost_after_control_indices = PackedInt32Array()
+surface_pads = Array[ExtResource("3_ip8nf")]([SubResource("Resource_qddbe")])
+checkpoints = Array[ExtResource("2_ip8nf")]([SubResource("Resource_yd8ii"), SubResource("Resource_ip8nf"), SubResource("Resource_t42wd"), SubResource("Resource_0u83v"), SubResource("Resource_2jnt2"), SubResource("Resource_brjta"), SubResource("Resource_fm8jo")])
+branches = Array[ExtResource("1_774sd")]([])

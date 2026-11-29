@@ -21,6 +21,21 @@ var _pad_deck_btn: Button
 var _pad_spin_w: SpinBox
 var _pad_spin_d: SpinBox
 var _pad_size_sync: bool = false
+var _cp_order_spin: SpinBox
+var _cp_width_spin: SpinBox
+var _cp_angle_spin: SpinBox
+var _cp_place_btn: Button
+var _cp_sync: bool = false
+var _boost_place_btn: Button
+var _jump_place_btn: Button
+var _point_dock: PanelContainer
+var _point_flow: HFlowContainer
+var _point_reopen: Button
+var _point_buttons: Array[Button] = []
+var _point_group: ButtonGroup
+var _point_list_key: String = ""
+var _point_list_sync: bool = false
+var _point_list_open: bool = false
 var _jump_after_check: CheckBox
 var _boost_after_check: CheckBox
 var _undo_stack: Array[Dictionary] = []
@@ -98,6 +113,8 @@ func _build_ui() -> void:
 	body.add_theme_constant_override("separation", 10)
 	column.add_child(body)
 
+	body.add_child(_make_point_dock())
+
 	_canvas = CourseCanvas.new()
 	_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -107,6 +124,10 @@ func _build_ui() -> void:
 	_canvas.surface_pad_created.connect(_on_surface_pad_created)
 	_canvas.surface_pad_selected.connect(_on_surface_pad_selected)
 	_canvas.surface_pad_move_started.connect(_on_surface_pad_move_started)
+	_canvas.checkpoint_created.connect(_on_checkpoint_created)
+	_canvas.checkpoint_selected.connect(_on_checkpoint_selected)
+	_canvas.checkpoint_move_started.connect(_on_checkpoint_move_started)
+	_canvas.checkpoint_delete_requested.connect(_on_delete_checkpoint)
 	body.add_child(_canvas)
 
 	var side := PanelContainer.new()
@@ -197,6 +218,8 @@ func _build_ui() -> void:
 	side_col.add_child(pad_row)
 	var boost_place := Button.new()
 	var jump_place := Button.new()
+	_boost_place_btn = boost_place
+	_jump_place_btn = jump_place
 	boost_place.text = "加速床"
 	boost_place.toggle_mode = true
 	boost_place.toggled.connect(func(on: bool) -> void: _on_place_toggled(0, on, boost_place, jump_place))
@@ -220,6 +243,31 @@ func _build_ui() -> void:
 	_pad_spin_d.value_changed.connect(_on_pad_size_changed)
 	_pad_spin_w.get_parent().visible = false
 	_pad_spin_d.get_parent().visible = false
+
+	side_col.add_child(_section_label("周回の判定線（ループでは番号順に通過し、周回が増えるのはゴール線だけ）"))
+	_cp_order_spin = _make_spin(1, 99, 1, side_col, "番号", true)
+	_cp_order_spin.value_changed.connect(_on_checkpoint_order_changed)
+	_cp_width_spin = _make_spin(2, 400, 0.5, side_col, "線の長さ")
+	_cp_width_spin.value_changed.connect(_on_checkpoint_width_changed)
+	_cp_width_spin.get_parent().visible = false
+	_cp_angle_spin = _make_spin(-180, 180, 1, side_col, "角度")
+	_cp_angle_spin.value_changed.connect(_on_checkpoint_angle_changed)
+	_cp_angle_spin.get_parent().visible = false
+	var cp_row := HBoxContainer.new()
+	side_col.add_child(cp_row)
+	_cp_place_btn = Button.new()
+	_cp_place_btn.text = "判定線を置く"
+	_cp_place_btn.toggle_mode = true
+	_cp_place_btn.toggled.connect(_on_checkpoint_place_toggled)
+	cp_row.add_child(_cp_place_btn)
+	var cp_flip := Button.new()
+	cp_flip.text = "向きを反転"
+	cp_flip.pressed.connect(_on_checkpoint_flip)
+	cp_row.add_child(cp_flip)
+	var cp_del := Button.new()
+	cp_del.text = "選択した判定線を削除"
+	cp_del.pressed.connect(_on_delete_checkpoint)
+	side_col.add_child(cp_del)
 
 	var tool_row := HBoxContainer.new()
 	side_col.add_child(tool_row)
@@ -262,6 +310,10 @@ func _build_ui() -> void:
 	add_branch.text = "枝を追加"
 	add_branch.pressed.connect(_on_add_branch)
 	branch_row.add_child(add_branch)
+	var del_branch := Button.new()
+	del_branch.text = "選択中の枝を削除"
+	del_branch.pressed.connect(_on_delete_branch)
+	branch_row.add_child(del_branch)
 
 	var file_row := HBoxContainer.new()
 	side_col.add_child(file_row)
@@ -415,8 +467,7 @@ func _rebuild_path_options() -> void:
 	if _course == null:
 		return
 	for i in _course.branches.size():
-		var kind := "ショートカット" if _course.branches[i].is_shortcut else "枝"
-		_path_label.add_item("%s %d" % [kind, i + 1], i + 1)
+		_path_label.add_item("枝 %d" % [i + 1], i + 1)
 
 
 func _path_list_id_to_edit_branch(list_id: int) -> int:
@@ -468,24 +519,14 @@ func _clone_course(src: CourseData) -> CourseData:
 	dst.main_widths = _copy_f32(src.main_widths)
 	dst.jump_after_control_indices = _copy_i32(src.jump_after_control_indices)
 	dst.boost_after_control_indices = _copy_i32(src.boost_after_control_indices)
-	dst.surface_pads = []
-	for pad in src.surface_pads:
-		if pad == null:
-			continue
-		var copy := CourseSurfacePad.new()
-		copy.kind = pad.kind
-		copy.center = pad.center
-		copy.half_extents = pad.half_extents
-		copy.angle = pad.angle
-		copy.deck_y = pad.deck_y
-		dst.surface_pads.append(copy)
+	dst.surface_pads = _clone_pads(src.surface_pads)
+	dst.checkpoints = _clone_checkpoints(src.checkpoints)
 	for b in src.branches:
 		if b == null:
 			continue
 		var nb := CourseBranchData.new()
 		nb.control_points = _copy_vec3(b.control_points)
 		nb.widths = _copy_f32(b.widths)
-		nb.is_shortcut = b.is_shortcut
 		dst.branches.append(nb)
 	return dst
 
@@ -547,6 +588,12 @@ func _sync_ui_from_course() -> void:
 	_sync_gimmick_canvas()
 	_canvas.surface_pads = _course.surface_pads
 	_canvas.selected_pad = -1
+	_canvas.checkpoints = _course.checkpoints
+	_canvas.selected_checkpoint = -1
+	_canvas.placing_checkpoint = false
+	if _cp_place_btn != null:
+		_cp_place_btn.set_pressed_no_signal(false)
+	_refresh_checkpoint_ui()
 	_select_path_option(-1)
 	_canvas.queue_redraw()
 
@@ -711,7 +758,106 @@ func _on_boost_after_toggled(on: bool) -> void:
 	_canvas.queue_redraw()
 
 
+func _make_point_dock() -> Control:
+	var column := VBoxContainer.new()
+	column.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	column.add_theme_constant_override("separation", 6)
+
+	_point_reopen = Button.new()
+	_point_reopen.text = "頂点"
+	_point_reopen.custom_minimum_size = Vector2(52, 36)
+	_point_reopen.visible = not _point_list_open
+	_point_reopen.pressed.connect(func() -> void: _set_point_list_open(true))
+	column.add_child(_point_reopen)
+
+	_point_dock = PanelContainer.new()
+	_point_dock.custom_minimum_size = Vector2(188, 0)
+	_point_dock.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_point_dock.visible = _point_list_open
+	column.add_child(_point_dock)
+
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", 8)
+	margin.add_theme_constant_override("margin_right", 8)
+	margin.add_theme_constant_override("margin_top", 8)
+	margin.add_theme_constant_override("margin_bottom", 8)
+	_point_dock.add_child(margin)
+
+	var inner := VBoxContainer.new()
+	inner.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	inner.add_theme_constant_override("separation", 6)
+	margin.add_child(inner)
+
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 6)
+	inner.add_child(header)
+	var title := Label.new()
+	title.text = "頂点"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	header.add_child(title)
+	var close_btn := Button.new()
+	close_btn.text = "閉じる"
+	close_btn.pressed.connect(func() -> void: _set_point_list_open(false))
+	header.add_child(close_btn)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	inner.add_child(scroll)
+
+	_point_flow = HFlowContainer.new()
+	_point_flow.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_point_flow.add_theme_constant_override("h_separation", 4)
+	_point_flow.add_theme_constant_override("v_separation", 4)
+	scroll.add_child(_point_flow)
+	return column
+
+
+func _set_point_list_open(open: bool) -> void:
+	_point_list_open = open
+	if _point_dock != null:
+		_point_dock.visible = open
+	if _point_reopen != null:
+		_point_reopen.visible = not open
+
+
+func _refresh_point_buttons() -> void:
+	if _point_flow == null or _canvas == null:
+		return
+	var pts := _active_points()
+	var key := "%d:%d" % [_canvas.edit_branch, pts.size()]
+	if key != _point_list_key:
+		_point_list_key = key
+		for child in _point_flow.get_children():
+			child.free()
+		_point_buttons.clear()
+		_point_group = ButtonGroup.new()
+		_point_group.allow_unpress = true
+		for i in pts.size():
+			var btn := Button.new()
+			btn.text = str(i)
+			btn.toggle_mode = true
+			btn.button_group = _point_group
+			btn.custom_minimum_size = Vector2(40, 28)
+			btn.focus_mode = Control.FOCUS_NONE
+			var index := i
+			btn.toggled.connect(func(on: bool) -> void:
+				if on and not _point_list_sync:
+					_canvas.select_and_focus(index)
+			)
+			_point_flow.add_child(btn)
+			_point_buttons.append(btn)
+	_point_list_sync = true
+	for i in _point_buttons.size():
+		var chosen := i == _selected
+		_point_buttons[i].set_pressed_no_signal(chosen)
+		_point_buttons[i].modulate = Color(1.0, 0.86, 0.35) if chosen else Color(1, 1, 1, 1)
+	_point_list_sync = false
+
+
 func _refresh_point_fields() -> void:
+	_refresh_point_buttons()
 	var pts := _active_points()
 	var enabled := _selected >= 0 and _selected < pts.size()
 	for spin in [_point_spin_x, _point_spin_y, _point_spin_z, _point_spin_w]:
@@ -865,7 +1011,6 @@ func _on_delete_point() -> void:
 func _on_add_branch() -> void:
 	_push_undo_snapshot()
 	var branch := CourseBranchData.new()
-	branch.is_shortcut = true
 	branch.control_points = PackedVector3Array([Vector3(0, 0, 0), Vector3(-6, 0, -8), Vector3(-12, 0, -20)])
 	branch.widths = PackedFloat32Array([_default_width(), _default_width(), _default_width()])
 	_course.branches.append(branch)
@@ -876,6 +1021,29 @@ func _on_add_branch() -> void:
 	_selected = -1
 	_refresh_point_fields()
 	_canvas.queue_redraw()
+
+
+func _on_delete_branch() -> void:
+	if _course == null:
+		return
+	var index := _canvas.edit_branch
+	if index < 0 or index >= _course.branches.size():
+		_status.text = "削除する枝を、上の一覧で選んでください。本線は削除できません"
+		return
+	_push_undo_snapshot()
+	var label := index + 1
+	_course.branches.remove_at(index)
+	if index < _canvas.branch_points.size():
+		_canvas.branch_points.remove_at(index)
+	if index < _canvas.branch_widths.size():
+		_canvas.branch_widths.remove_at(index)
+	_canvas.set_edit_target(-1)
+	_selected = -1
+	_rebuild_path_options()
+	_select_path_option(-1)
+	_refresh_point_fields()
+	_canvas.queue_redraw()
+	_status.text = "枝 %d を削除しました" % label
 
 
 func _ensure_widths_main() -> void:
@@ -904,6 +1072,7 @@ func _push_undo_snapshot() -> void:
 		"jump_ix": _course.jump_after_control_indices.duplicate(),
 		"boost_ix": _course.boost_after_control_indices.duplicate(),
 		"pads": _clone_pads(_course.surface_pads),
+		"checkpoints": _clone_checkpoints(_course.checkpoints),
 		"edit_branch": _canvas.edit_branch,
 		"selected": _selected,
 	}
@@ -949,6 +1118,11 @@ func _on_undo() -> void:
 		_course.surface_pads = snap["pads"]
 		_canvas.surface_pads = _course.surface_pads
 		_canvas.selected_pad = -1
+	if snap.has("checkpoints"):
+		_course.checkpoints = snap["checkpoints"]
+		_canvas.checkpoints = _course.checkpoints
+		_canvas.selected_checkpoint = -1
+		_refresh_checkpoint_ui()
 	_sync_gimmick_canvas()
 	_canvas.edit_branch = int(snap["edit_branch"])
 	_selected = int(snap["selected"])
@@ -958,6 +1132,154 @@ func _on_undo() -> void:
 	_refresh_point_fields()
 	_refresh_pad_deck_ui()
 	_status.text = "元に戻しました"
+
+
+func _on_checkpoint_place_toggled(on: bool) -> void:
+	_canvas.placing_checkpoint = on
+	if on:
+		_canvas.place_kind = -1
+		if _boost_place_btn != null:
+			_boost_place_btn.set_pressed_no_signal(false)
+		if _jump_place_btn != null:
+			_jump_place_btn.set_pressed_no_signal(false)
+		_status.text = "道を横切るようにドラッグして判定線を置きます。番号は左の値です"
+	_canvas.queue_redraw()
+
+
+func _on_checkpoint_created(center: Vector2, half_width: float, angle: float, deck_y: float) -> void:
+	if _course == null:
+		return
+	_push_undo_snapshot()
+	var gate := CourseCheckpoint.new()
+	gate.order = int(_cp_order_spin.value)
+	gate.center = center
+	gate.half_width = half_width
+	gate.angle = angle
+	gate.deck_y = deck_y
+	_course.checkpoints.append(gate)
+	_canvas.checkpoints = _course.checkpoints
+	_canvas.selected_checkpoint = _course.checkpoints.size() - 1
+	_canvas.checkpoint_order = gate.order
+	_canvas.queue_redraw()
+	_refresh_checkpoint_ui()
+	_status.text = "判定線 %d を置きました。同じ番号は枝と本線の両方に置けます" % gate.order
+
+
+func _on_checkpoint_selected(index: int) -> void:
+	_canvas.selected_checkpoint = index
+	_refresh_checkpoint_ui()
+	_canvas.queue_redraw()
+
+
+func _on_checkpoint_move_started() -> void:
+	_push_undo_snapshot()
+
+
+func _selected_checkpoint() -> CourseCheckpoint:
+	if _course == null:
+		return null
+	var index := _canvas.selected_checkpoint
+	if index < 0 or index >= _course.checkpoints.size():
+		return null
+	return _course.checkpoints[index]
+
+
+func _refresh_checkpoint_ui() -> void:
+	if _cp_order_spin == null or _cp_width_spin == null or _cp_angle_spin == null:
+		return
+	var gate := _selected_checkpoint()
+	_cp_width_spin.get_parent().visible = gate != null
+	_cp_width_spin.editable = gate != null
+	_cp_angle_spin.get_parent().visible = gate != null
+	_cp_angle_spin.editable = gate != null
+	_cp_sync = true
+	if gate == null:
+		_canvas.checkpoint_order = int(_cp_order_spin.value)
+	else:
+		_cp_order_spin.set_value_no_signal(gate.order)
+		_cp_width_spin.set_value_no_signal(gate.half_width * 2.0)
+		_cp_angle_spin.set_value_no_signal(_checkpoint_degrees(gate.angle))
+		_canvas.checkpoint_order = gate.order
+	_cp_sync = false
+
+
+func _checkpoint_degrees(angle: float) -> float:
+	return fposmod(rad_to_deg(angle) + 180.0, 360.0) - 180.0
+
+
+func _on_checkpoint_angle_changed(value: float) -> void:
+	if _cp_sync:
+		return
+	var gate := _selected_checkpoint()
+	if gate == null:
+		return
+	_push_undo_snapshot()
+	gate.angle = deg_to_rad(value)
+	_canvas.queue_redraw()
+
+
+func _on_checkpoint_order_changed(value: float) -> void:
+	if _cp_sync:
+		return
+	var order := int(value)
+	_canvas.checkpoint_order = order
+	var gate := _selected_checkpoint()
+	if gate == null:
+		return
+	_push_undo_snapshot()
+	gate.order = order
+	_canvas.queue_redraw()
+	_status.text = "判定線の番号を %d にしました" % order
+
+
+func _on_checkpoint_width_changed(value: float) -> void:
+	if _cp_sync:
+		return
+	var gate := _selected_checkpoint()
+	if gate == null:
+		return
+	_push_undo_snapshot()
+	gate.half_width = float(value) * 0.5
+	_canvas.queue_redraw()
+
+
+func _on_checkpoint_flip() -> void:
+	var gate := _selected_checkpoint()
+	if gate == null:
+		_status.text = "向きを変える判定線を選んでください"
+		return
+	_push_undo_snapshot()
+	gate.angle += PI
+	_canvas.queue_redraw()
+	_status.text = "判定線の向きを反転しました"
+
+
+func _on_delete_checkpoint() -> void:
+	var index := _canvas.selected_checkpoint
+	if _course == null or index < 0 or index >= _course.checkpoints.size():
+		return
+	_push_undo_snapshot()
+	_course.checkpoints.remove_at(index)
+	_canvas.checkpoints = _course.checkpoints
+	_canvas.selected_checkpoint = -1
+	_refresh_checkpoint_ui()
+	_canvas.queue_redraw()
+	_status.text = "判定線を削除しました"
+
+
+func _clone_checkpoints(src: Array[CourseCheckpoint]) -> Array[CourseCheckpoint]:
+	var out: Array[CourseCheckpoint] = []
+	for gate in src:
+		if gate == null:
+			continue
+		var copy := CourseCheckpoint.new()
+		copy.order = gate.order
+		copy.center = gate.center
+		copy.half_width = gate.half_width
+		copy.angle = gate.angle
+		copy.deck_y = gate.deck_y
+		out.append(copy)
+	return out
 
 
 func _clone_pads(src: Array[CourseSurfacePad]) -> Array[CourseSurfacePad]:
@@ -979,6 +1301,9 @@ func _on_place_toggled(kind: int, on: bool, self_btn: Button, other_btn: Button)
 	if on:
 		other_btn.set_pressed_no_signal(false)
 		_canvas.place_kind = kind
+		_canvas.placing_checkpoint = false
+		if _cp_place_btn != null:
+			_cp_place_btn.set_pressed_no_signal(false)
 		_status.text = "キャンバスをドラッグして範囲を指定"
 	elif _canvas.place_kind == kind:
 		_canvas.place_kind = -1

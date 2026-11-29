@@ -1,10 +1,43 @@
-[gd_resource type="Resource" script_class="CourseData" load_steps=6 format=3]
+[gd_resource type="Resource" script_class="CourseData" load_steps=11 format=3]
 
 [ext_resource type="Script" path="res://race/course_branch_data.gd" id="1_sjyjm"]
 [ext_resource type="Script" path="res://race/course_data.gd" id="2_7kn1t"]
+[ext_resource type="Script" path="res://race/course_checkpoint.gd" id="2_pykms"]
 [ext_resource type="Script" path="res://race/course_surface_pad.gd" id="3_7kn1t"]
 
-[sub_resource type="Resource" id="Resource_7kn1t"]
+[sub_resource type="Resource" id="Resource_pykms"]
+script = ExtResource("2_pykms")
+order = 4
+center = Vector2(197.678, -127.796)
+half_width = 30.1089
+angle = 0.654623
+deck_y = 23.752
+
+[sub_resource type="Resource" id="Resource_7hgln"]
+script = ExtResource("2_pykms")
+order = 3
+center = Vector2(198.88, 33.4394)
+half_width = 28.3639
+angle = -3.13869
+deck_y = -9.51663
+
+[sub_resource type="Resource" id="Resource_20263"]
+script = ExtResource("2_pykms")
+order = 2
+center = Vector2(84.9522, 7.08816)
+half_width = 26.7271
+angle = 0.963008
+deck_y = 25.1765
+
+[sub_resource type="Resource" id="Resource_16nhe"]
+script = ExtResource("2_pykms")
+order = 1
+center = Vector2(-87.8142, -7.36672)
+half_width = 28.794
+angle = 2.7691
+deck_y = 0.448956
+
+[sub_resource type="Resource" id="Resource_imwpq"]
 script = ExtResource("3_7kn1t")
 kind = 0
 center = Vector2(149.945, 95.5848)
@@ -12,7 +45,7 @@ half_extents = Vector2(11.8327, 6.60518)
 angle = 0.542082
 deck_y = inf
 
-[sub_resource type="Resource" id="Resource_pykms"]
+[sub_resource type="Resource" id="Resource_huoej"]
 script = ExtResource("3_7kn1t")
 kind = 1
 center = Vector2(160.32, -86.5788)
@@ -32,5 +65,6 @@ main_control_points = PackedVector3Array(23.1713, 0, -92.8363, -12, -10, 48.5, -
 main_widths = PackedFloat32Array(32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32)
 jump_after_control_indices = PackedInt32Array()
 boost_after_control_indices = PackedInt32Array()
-surface_pads = Array[ExtResource("3_7kn1t")]([SubResource("Resource_7kn1t"), SubResource("Resource_pykms")])
+surface_pads = Array[ExtResource("3_7kn1t")]([SubResource("Resource_imwpq"), SubResource("Resource_huoej")])
+checkpoints = Array[ExtResource("2_pykms")]([SubResource("Resource_pykms"), SubResource("Resource_7hgln"), SubResource("Resource_20263"), SubResource("Resource_16nhe")])
 branches = Array[ExtResource("1_sjyjm")]([])
