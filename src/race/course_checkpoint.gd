@@ -8,7 +8,7 @@ extends Resource
 @export var half_width: float = 8.0
 ## 進行方向。0 は +Z。この向きに横切ったときだけ数える。
 @export var angle: float = 0.0
-## この線が属する路面の高さ。別の高さの道で同じ平面を通っても反応しない。
+## 見た目を置く高さ。通過判定には使わない。上下に別の道が無い場所に置く。
 @export var deck_y: float = 0.0
 
 

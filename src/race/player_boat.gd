@@ -5,9 +5,9 @@ const SPEED_TO_KMH := 4.2
 const CRUISE_KMH := 150.0
 const MAX_SPEED := CRUISE_KMH / SPEED_TO_KMH
 const ACCEL := 40.0
-const BOOST_ACCEL_MUL := 1.75
+const BOOST_ACCEL_MUL := 3.0
 ## 加速床。巡航より速く、チャージ解放（300 km/h）より遅い。
-const BOOST_KMH := 180.0
+const BOOST_KMH := 250.0
 const BOOST_MAX_SPEED := BOOST_KMH / SPEED_TO_KMH
 ## 加速床を出たあと、巡航まで戻す速さ（内部速度/秒）
 const BOOST_COAST_DECEL := 5.0

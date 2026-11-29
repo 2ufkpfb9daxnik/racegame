@@ -456,11 +456,6 @@ func _build_hud() -> void:
 	_hud_order.add_theme_font_size_override("font_size", 18)
 	vbox.add_child(_hud_order)
 
-	var help := Label.new()
-	help.text = "常時アクセル / A・D:ハンドル / 左クリックかJを押しながら大きく曲げるとチャージ / 2と1でブレーキを離すとスタートダッシュ / CPUが同じコースを走る"
-	help.add_theme_font_size_override("font_size", 18)
-	vbox.add_child(help)
-
 	var debug_hit := CheckBox.new()
 	debug_hit.text = "当たり判定を表示"
 	debug_hit.button_pressed = GameState.debug_show_collision
@@ -663,7 +658,7 @@ func _add_checkpoint_visuals() -> void:
 		var side := Vector3(fwd.z, 0.0, -fwd.x)
 		var body := MeshInstance3D.new()
 		var box := BoxMesh.new()
-		var gate_height := 9.6
+		var gate_height := 20.0
 		box.size = Vector3(gate.half_width * 2.0, gate_height, 0.35)
 		body.mesh = box
 		var mat := StandardMaterial3D.new()
@@ -672,7 +667,7 @@ func _add_checkpoint_visuals() -> void:
 		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		body.material_override = mat
-		body.position = Vector3(gate.center.x, gate.deck_y + gate_height * 0.5, gate.center.y)
+		body.position = Vector3(gate.center.x, gate.deck_y, gate.center.y)
 		body.basis = Basis(side, Vector3.UP, fwd)
 		add_child(body)
 		var label := Label3D.new()
@@ -726,7 +721,7 @@ func _update_checkpoint_lap(entry: RaceEntry, delta: float) -> void:
 	if entry.have_prev:
 		var prev := entry.prev
 		if not (_course_closed and entry.lap_ready):
-			_try_cross_checkpoint(entry, prev, curr, body.global_position.y)
+			_try_cross_checkpoint(entry, prev, curr)
 		if _course_closed and entry.lap_ready and _crossed_goal_line(prev, curr, body.global_position.y):
 			entry.cp_step = 0
 			_complete_lap(entry)
@@ -738,7 +733,7 @@ func _update_checkpoint_lap(entry: RaceEntry, delta: float) -> void:
 			entry.lap_ready = true
 
 
-func _try_cross_checkpoint(entry: RaceEntry, prev: Vector2, curr: Vector2, body_y: float) -> void:
+func _try_cross_checkpoint(entry: RaceEntry, prev: Vector2, curr: Vector2) -> void:
 	if _course_closed and entry.lap_ready:
 		return
 	if entry.cp_step < 0 or entry.cp_step >= _cp_orders.size():
@@ -749,12 +744,10 @@ func _try_cross_checkpoint(entry: RaceEntry, prev: Vector2, curr: Vector2, body_
 	for gate in _checkpoints:
 		if gate == null or gate.order != needed:
 			continue
-		if absf(body_y - gate.deck_y) > CourseBuilder.DECK_GAP:
-			continue
 		var fwd := gate.forward()
 		var prev_f := (prev - gate.center).dot(fwd)
 		var curr_f := (curr - gate.center).dot(fwd)
-		if prev_f >= -0.05 or curr_f <= 0.05:
+		if prev_f >= 0.0 or curr_f < 0.0:
 			continue
 		var denom := prev_f - curr_f
 		if absf(denom) < 0.0001:
@@ -786,7 +779,7 @@ func _crossed_goal_line(prev: Vector2, curr: Vector2, body_y: float) -> bool:
 	var origin := Vector2(line_pos.x, line_pos.z)
 	var prev_f := (prev - origin).dot(fwd)
 	var curr_f := (curr - origin).dot(fwd)
-	if prev_f >= -0.05 or curr_f <= 0.05:
+	if prev_f >= 0.0 or curr_f < 0.0:
 		return false
 	var denom := prev_f - curr_f
 	if absf(denom) < 0.0001:
